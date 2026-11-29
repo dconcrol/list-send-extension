@@ -379,22 +379,40 @@
     return false;
   }
 
+  function normalizeBounceCapture(value) {
+    let email = String(value || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^mailto:/i, '')
+      .replace(/^[<\s("']+/, '')
+      .replace(/[>\s)"',\.;:]+$/g, '');
+    // Strip zero-width / bidi marks Gmail sometimes injects into copied text.
+    email = email.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '');
+    if (!email.includes('@')) return '';
+    if (isBounceSystemAddress(email)) return '';
+    if (isStrictEmail(email)) return email;
+    // Looser accept for DSN captures that almost match.
+    if (/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)) return email.toLowerCase();
+    return '';
+  }
+
   function extractBounceRecipients(text) {
-    const raw = String(text || '');
+    const raw = String(text || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '');
     const found = new Set();
     const add = (value) => {
-      const email = normalizeEmail(value);
-      if (!email || isBounceSystemAddress(email)) return;
-      found.add(email);
+      const email = normalizeBounceCapture(value);
+      if (email) found.add(email);
     };
 
-    // Failure: "…failed permanently:" then the address.
-    // Delay: "temporary problem delivering your message to user@domain"
+    // Failure + Delay phrasing (Gmail Mail Delivery Subsystem).
     const primary = [
-      /Delivery to the following recipient failed permanently:\s*<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
-      /delivering your message to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
-      /(?:temporary problem|problem) delivering your message to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
-      /Delivery incomplete[\s\S]{0,160}?to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi
+      /Delivery to the following recipient failed permanently:\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /(?:temporary problem|problem) delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /Delivery incomplete[\s\S]{0,200}?to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /failed permanently[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi
     ];
     let match;
     for (const re of primary) {
@@ -414,21 +432,16 @@
     }
     if (found.size) return [...found].sort();
 
-    // Fallback: emails on/after lines that mention delivery failure or delay.
-    const lines = raw.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const nearby = `${lines[i - 1] || ''} ${line} ${lines[i + 1] || ''}`;
-      if (
-        !/(failed permanently|delivery to the following recipient|delivering your message to|delivery incomplete|final-recipient|mailbox not found|user unknown|undeliverable|temporary problem)/i.test(
-          nearby
-        )
-      ) {
-        continue;
+    // Fallback: any email near DSN language in the visible body.
+    if (
+      /(delivery status notification|delivery incomplete|failed permanently|delivering your message to|mail delivery subsystem|final-recipient|mailbox not found|temporary problem)/i.test(
+        raw
+      )
+    ) {
+      const emails = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+      for (const email of emails) {
+        add(email);
       }
-      const emails =
-        `${line} ${lines[i + 1] || ''}`.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
-      emails.forEach(add);
     }
 
     return [...found].sort();

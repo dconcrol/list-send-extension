@@ -1899,11 +1899,36 @@
   }
 
   function gmailOpenMessageBody() {
-    const bodies = [
-      ...document.querySelectorAll('div.a3s.aiL, div.a3s, [data-message-id] .a3s, div[role="listitem"] .a3s')
-    ].filter((el) => visible(el) && !el.closest('#cvlist-host'));
-    if (!bodies.length) return '';
-    return bodies.map((el) => el.innerText || el.textContent || '').join('\n').trim();
+    const parts = [];
+    const pushText = (el) => {
+      if (!el || el.closest('#cvlist-host') || !visible(el)) return;
+      const text = (el.innerText || el.textContent || '').trim();
+      if (text.length > 12) parts.push(text);
+    };
+
+    for (const el of document.querySelectorAll(
+      'div.a3s.aiL, div.a3s, .ii.gt div.a3s, [data-message-id] .a3s, div[role="listitem"] .a3s, .adn .a3s, .ii.gt'
+    )) {
+      pushText(el);
+    }
+
+    // Reading-pane fallback: whole open-message region (includes Delay/Failure copy).
+    if (!parts.length) {
+      pushText(
+        document.querySelector('div[role="main"] .nH.if, div[role="main"] .AO .nH.aNw, div[role="main"] .aeJ')
+      );
+    }
+
+    // Last resort: any visible mailto in the main pane.
+    if (!parts.length || !/delivering your message to|failed permanently|delivery incomplete/i.test(parts.join('\n'))) {
+      const mailtos = [...document.querySelectorAll('div[role="main"] a[href^="mailto:"]')]
+        .filter((el) => visible(el) && !el.closest('#cvlist-host'))
+        .map((el) => el.getAttribute('href') || el.textContent || '')
+        .join('\n');
+      if (mailtos) parts.push(mailtos);
+    }
+
+    return parts.join('\n').trim();
   }
 
   function listBounceRows(SheetApi) {
@@ -1918,6 +1943,8 @@
     return (emails || []).filter((email) => {
       if (!email) return false;
       if (own && emailsMatch(email, own)) return false;
+      // Sending-account / bounce-system domains — never treat as failed recipients.
+      if (/@(?:getjobforge\.org|jobforge\.com|bounces\.[a-z0-9.-]+)$/i.test(email)) return false;
       return true;
     });
   }
@@ -2081,22 +2108,32 @@
         continue;
       }
 
-      // Mark this body so identical Delay/Failure shells are not treated as progress forever.
-      const bodyKey = body.replace(/\s+/g, ' ').trim().slice(0, 240);
-      if (seenBodies.has(bodyKey)) {
-        idlePasses += 1;
-        continue;
-      }
-      seenBodies.add(bodyKey);
       previousBody = body;
       openedOk += 1;
       idlePasses = 0;
 
-      const emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body));
+      let emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body));
+      // Body fingerprint uses extracted emails when possible so different recipients are never collapsed.
+      const bodyKey =
+        emails.join('|') ||
+        body.replace(/\s+/g, ' ').trim().slice(0, 320);
+      if (seenBodies.has(bodyKey) && emails.length) {
+        onProgress(`Opened ${openedOk} · ${found.size} unique addresses`);
+        await sleep(120);
+        continue;
+      }
+      seenBodies.add(bodyKey);
+
       emails.forEach((email) => found.add(email));
-      onProgress(
-        `Opened ${openedOk} (${kind}) · ${found.size} address${found.size === 1 ? '' : 'es'}`
-      );
+      if (!emails.length) {
+        onProgress(
+          `Opened ${openedOk} (${kind}) · no address in body · ${found.size} total`
+        );
+      } else {
+        onProgress(
+          `Opened ${openedOk} (${kind}) · ${found.size} address${found.size === 1 ? '' : 'es'}`
+        );
+      }
       await sleep(160);
     }
 
