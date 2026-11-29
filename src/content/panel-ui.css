@@ -720,10 +720,25 @@ button.wide {
   color: #c24132;
 }
 
-.bounce-table-wrap {
+.bounce-table-wrap,
+.table-wrap.bounce-table-wrap {
   margin-top: 12px;
-  max-height: min(52vh, 420px);
+  max-height: min(72vh, 640px);
   overflow: auto;
+}
+
+.bounce-table .col-email {
+  font-family: ui-monospace, 'Cascadia Mono', Menlo, monospace;
+  font-size: 12px;
+  color: var(--ivory);
+  word-break: break-all;
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.35;
+}
+
+.bounce-table .col-status {
+  width: 96px;
 }
 
 .status {
