@@ -204,8 +204,16 @@
     }
   }
 
+  function displayAccountEmail() {
+    if (state.gmailEmail) return state.gmailEmail;
+    const selected = selectedAliasList();
+    if (selected.length) return selected[0];
+    if (state.aliases?.length) return state.aliases[0];
+    return '';
+  }
+
   function gmailChipHtml() {
-    const addr = state.gmailEmail || 'Not detected';
+    const addr = displayAccountEmail() || 'Not detected';
     return `<span class="gmail-chip" id="gmailLabel" title="${esc(addr)}">
       <span class="gmail-chip-kicker">${esc(mailPlatform())}</span>
       <span class="gmail-chip-addr">${esc(addr)}</span>
@@ -286,7 +294,7 @@
 
   function applyGmailChip() {
     const addr = root.querySelector('#gmailLabel .gmail-chip-addr');
-    if (addr) addr.textContent = state.gmailEmail || 'Not detected';
+    if (addr) addr.textContent = displayAccountEmail() || 'Not detected';
   }
 
   async function persistSelectedAliases() {
@@ -350,8 +358,11 @@
 
   function refreshMailPageDom() {
     if (state.page !== 'mail') return;
+    refreshGmailIdentity();
     const chip = root.querySelector('#gmailLabel .gmail-chip-addr');
-    if (chip) chip.textContent = state.gmailEmail || 'Not detected';
+    if (chip) chip.textContent = displayAccountEmail() || 'Not detected';
+    const label = root.querySelector('#gmailLabel');
+    if (label) label.title = displayAccountEmail() || 'Not detected';
     const bar = root.getElementById('aliasBar');
     if (bar) {
       bar.outerHTML = aliasListHtml();
@@ -408,6 +419,10 @@
       }
       state.selectedAliases = next;
       await persistSelectedAliases();
+      refreshGmailIdentity();
+      if (!state.gmailEmail && state.aliases.length) {
+        state.gmailEmail = selectedAliasList()[0] || state.aliases[0];
+      }
       refreshMailPageDom();
       toast(
         state.aliases.length > 1 ? 'ok' : 'err',

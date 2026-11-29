@@ -638,7 +638,10 @@
       await closeFromMenu(compose);
 
       const current = currentFromEmail(compose);
-      if (current) aliases = finalizeAliasList([...aliases, current], compose);
+      if (current) {
+        rememberAccountEmail(current);
+        aliases = finalizeAliasList([...aliases, current], compose);
+      }
 
       if (aliases.length <= 1) {
         onProgress('Retrying Private Email From menu…');
@@ -655,6 +658,7 @@
         const fallback = detectLoggedInEmail();
         if (fallback) aliases = [fallback];
       }
+      if (!cachedAccountEmail && aliases.length) rememberAccountEmail(aliases[0]);
       return aliases;
     } finally {
       if (opened) await discardCompose(compose);
@@ -754,26 +758,58 @@
     throw new Error(`From alias ${wanted} was not found in Private Email.`);
   }
 
+  let cachedAccountEmail = null;
+
+  function rememberAccountEmail(email) {
+    const value = normalizeEmail(email);
+    if (value) cachedAccountEmail = value;
+    return cachedAccountEmail;
+  }
+
   function detectLoggedInEmail() {
     const nodes = [
-      document.querySelector('[data-zid="sidebarUserProfile"]'),
-      document.querySelector('.spm-user-profile-dropdown'),
-      document.querySelector('#userProfileDropdown'),
-      document.querySelector('.spm-user-profile-email'),
-      document.querySelector('[data-zid="displayUserEmail"]')
+      ...queryAllDeep(document, '[data-zid="sidebarUserProfile"]'),
+      ...queryAllDeep(document, '[data-zid="displayUserEmail"]'),
+      ...queryAllDeep(document, '[data-zid*="userProfile" i], [data-zid*="UserEmail" i], [data-zid*="account" i]'),
+      ...document.querySelectorAll(
+        '.spm-user-profile-dropdown, #userProfileDropdown, .spm-user-profile-email, .user-email, .account-email'
+      ),
+      ...document.querySelectorAll('[class*="user-profile" i], [class*="UserEmail" i], [class*="account-email" i]')
     ];
     for (const node of nodes) {
-      const email = extractEmail(node && (node.innerText || node.textContent));
-      if (email) return email;
+      if (!node || node.closest('#cvlist-host')) continue;
+      const email = extractEmail(
+        `${node.innerText || node.textContent || ''} ${node.getAttribute('title') || ''} ${
+          node.getAttribute('aria-label') || ''
+        }`
+      );
+      if (email) return rememberAccountEmail(email);
     }
-    for (const el of document.querySelectorAll('[role="tooltip"]')) {
-      const email = extractEmail(el.innerText || el.textContent);
-      if (email) return email;
+
+    for (const el of document.querySelectorAll('[role="tooltip"], [aria-label*="@" i], [title*="@" i]')) {
+      if (el.closest('#cvlist-host')) continue;
+      const email = extractEmail(
+        `${el.innerText || el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${
+          el.getAttribute('title') || ''
+        }`
+      );
+      if (email) return rememberAccountEmail(email);
     }
+
     const compose = latestUsableCompose();
     if (compose) {
       const email = currentFromEmail(compose);
-      if (email) return email;
+      if (email) return rememberAccountEmail(email);
+    }
+
+    if (cachedAccountEmail) return cachedAccountEmail;
+
+    // Last resort: any visible account/header email that is not a CID image name.
+    for (const el of queryAllDeep(document, 'header, aside, nav, [role="banner"], [role="navigation"]')) {
+      if (!el || el.closest('#cvlist-host') || !visible(el)) continue;
+      const text = (el.innerText || '').slice(0, 500);
+      const email = extractEmail(text);
+      if (email) return rememberAccountEmail(email);
     }
     return null;
   }
