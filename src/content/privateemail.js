@@ -1225,9 +1225,30 @@
     return [...new Set(rows)].slice(0, 200);
   }
 
+  function privateRowStableId(row) {
+    if (!row) return '';
+    const attr =
+      row.getAttribute('data-zid') ||
+      row.getAttribute('data-id') ||
+      row.getAttribute('data-message-id') ||
+      row.getAttribute('id') ||
+      row.querySelector('[data-zid], [data-id], [data-message-id]')?.getAttribute('data-zid') ||
+      row.querySelector('[data-zid], [data-id], [data-message-id]')?.getAttribute('data-id') ||
+      '';
+    if (attr) return `id:${attr}`;
+    const text = (row.innerText || '').replace(/\s+/g, ' ').trim();
+    return `row:${text.slice(0, 280)}`;
+  }
+
   function privateRowMeta(row) {
     const text = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
-    return { from: text.slice(0, 120), subject: text.slice(0, 180), snippet: text, text };
+    return {
+      from: text.slice(0, 120),
+      subject: text.slice(0, 180),
+      snippet: text,
+      text,
+      key: privateRowStableId(row)
+    };
   }
 
   function privateOpenMessageBody() {
@@ -1265,65 +1286,63 @@
     let scanned = 0;
     const maxMessages = 50;
     const seenKeys = new Set();
+    let emptyPasses = 0;
+    let usedFallback = false;
 
-    for (let pass = 0; pass < 6 && scanned < maxMessages; pass += 1) {
-      const rows = privateMessageRows().filter((row) => {
+    for (let pass = 0; pass < 12 && scanned < maxMessages; pass += 1) {
+      let rows = privateMessageRows().filter((row) => {
         const meta = privateRowMeta(row);
-        const key = meta.text.slice(0, 180);
-        if (seenKeys.has(key)) return false;
+        if (!meta.key || seenKeys.has(meta.key)) return false;
         return SheetApi.isBounceMessageMeta(meta);
       });
-      if (!rows.length && pass === 0) {
-        // Fallback: open recent visible messages and parse any DSN bodies.
-        const recent = privateMessageRows().slice(0, 30);
-        for (const row of recent) {
-          if (scanned >= maxMessages) break;
-          const meta = privateRowMeta(row);
-          const key = meta.text.slice(0, 180);
-          if (seenKeys.has(key)) continue;
-          seenKeys.add(key);
-          scanned += 1;
-          onProgress(`Checking message ${scanned}…`);
-          try {
-            await openPrivateRow(row);
-            const body = privateOpenMessageBody() || meta.text;
-            if (!SheetApi.isBounceMessageMeta({ subject: body, snippet: body }) && !/final-recipient|undeliverable|delivery status/i.test(body)) {
-              continue;
-            }
-            SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
-          } catch {
-            /* continue */
-          }
-          await randDelay(200, 450);
+
+      if (!rows.length && pass === 0 && !usedFallback) {
+        usedFallback = true;
+        rows = privateMessageRows()
+          .filter((row) => {
+            const meta = privateRowMeta(row);
+            return meta.key && !seenKeys.has(meta.key);
+          })
+          .slice(0, 30);
+      }
+
+      if (!rows.length) {
+        emptyPasses += 1;
+        if (emptyPasses >= 2) break;
+        const scroller =
+          document.querySelector('.spm-message-list, .spm-mail-list, [data-zid*="messageList" i], [role="list"]') ||
+          null;
+        if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
+          scroller.scrollTop = Math.min(scroller.scrollTop + 600, scroller.scrollHeight);
+          await sleep(450);
+          continue;
         }
         break;
       }
+      emptyPasses = 0;
 
-      for (const row of rows) {
-        if (scanned >= maxMessages) break;
-        const meta = privateRowMeta(row);
-        const key = meta.text.slice(0, 180);
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
-        scanned += 1;
-        onProgress(`Reading bounce ${scanned}…`);
-        try {
-          await openPrivateRow(row);
-          const body = privateOpenMessageBody() || meta.text;
-          SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
-        } catch {
-          /* continue */
+      const row = rows[0];
+      const meta = privateRowMeta(row);
+      if (!meta.key || seenKeys.has(meta.key)) continue;
+      seenKeys.add(meta.key);
+      scanned += 1;
+      onProgress(`Reading bounce ${scanned}…`);
+      try {
+        await openPrivateRow(row);
+        const body = privateOpenMessageBody() || meta.text;
+        if (
+          usedFallback &&
+          !SheetApi.isBounceMessageMeta({ subject: body, snippet: body }) &&
+          !/final-recipient|undeliverable|delivery status/i.test(body)
+        ) {
+          await randDelay(150, 300);
+          continue;
         }
-        await randDelay(200, 450);
+        SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
+      } catch {
+        /* continue */
       }
-
-      const scroller =
-        document.querySelector('.spm-message-list, .spm-mail-list, [data-zid*="messageList" i], [role="list"]') ||
-        null;
-      if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
-        scroller.scrollTop = Math.min(scroller.scrollTop + 600, scroller.scrollHeight);
-        await sleep(450);
-      } else break;
+      await randDelay(200, 450);
     }
 
     const emails = [...found].sort();

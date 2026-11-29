@@ -394,26 +394,29 @@
       /(?:X-Failed-Recipients|Failed[- ]Recipient):\s*([^\s<>]+@[^\s<>]+)/gi,
       /(?:To|Recipient):\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
       /(?:was not delivered to|could not be delivered to|failed permanently for|delivery to)\s*:?\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /(?:The following address(?:es)? failed|The following recipients? failed)[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi
+      /(?:The following address(?:es)? failed|The following recipients? failed)[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /Delivery to the following recipient[^\n]*\n+\s*<?([^\s<>]+@[^\s<>]+)>?/gi
     ];
     for (const re of patterns) {
       let match;
       while ((match = re.exec(raw))) add(match[1]);
     }
 
-    // Fallback: emails near bounce language.
+    // Fallback: emails near bounce language (including the next line after the phrase).
     const lines = raw.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       const nearby = `${lines[i - 1] || ''} ${line} ${lines[i + 1] || ''}`;
       if (
-        !/(undeliverable|not delivered|delivery status|permanent failure|mailbox unavailable|user unknown|does not exist|rejected|failed recipient|final-recipient)/i.test(
+        !/(undeliverable|not delivered|delivery status|delivery to the following|permanent failure|mailbox unavailable|user unknown|does not exist|rejected|failed recipient|final-recipient)/i.test(
           nearby
         )
       ) {
         continue;
       }
-      const emails = line.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+      const emails = `${line} ${lines[i + 1] || ''}`.match(
+        /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
+      ) || [];
       emails.forEach(add);
     }
 
