@@ -1968,7 +1968,11 @@
       if (gmailNoMailSelected()) return false;
       const body = gmailOpenMessageBody();
       if (body.length < 20) return false;
-      if (!/failed permanently|delivery to the following recipient|final-recipient|undeliverable/i.test(body)) {
+      if (
+        !/failed permanently|delivery to the following recipient|delivering your message to|delivery incomplete|temporary problem|final-recipient|undeliverable/i.test(
+          body
+        )
+      ) {
         return false;
       }
       if (previousBody && body === previousBody) return false;
@@ -1986,7 +1990,9 @@
         const body = gmailOpenMessageBody();
         return (
           body.length > 20 &&
-          /failed permanently|delivery to the following recipient/i.test(body) &&
+          /failed permanently|delivery to the following recipient|delivering your message to|delivery incomplete|temporary problem/i.test(
+            body
+          ) &&
           (!previousBody || body !== previousBody)
         );
       }, {

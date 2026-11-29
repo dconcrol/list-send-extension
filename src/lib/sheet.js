@@ -388,12 +388,17 @@
       found.add(email);
     };
 
-    // Gmail / common MTA: "Delivery to the following recipient failed permanently:" then the address.
-    // \s* matches spaces or a newline between the colon and the email.
-    const primary =
-      /Delivery to the following recipient failed permanently:\s*<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi;
+    // Failure: "Delivery to the following recipient failed permanently:" then the address.
+    // Delay: "temporary problem delivering your message to user@domain"
+    const primary = [
+      /Delivery to the following recipient failed permanently:\s*<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
+      /(?:temporary problem|problem) delivering your message to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
+      /Delivery incomplete[\s\S]{0,120}?delivering your message to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi
+    ];
     let match;
-    while ((match = primary.exec(raw))) add(match[1]);
+    for (const re of primary) {
+      while ((match = re.exec(raw))) add(match[1]);
+    }
     if (found.size) return [...found].sort();
 
     const patterns = [
@@ -408,13 +413,13 @@
     }
     if (found.size) return [...found].sort();
 
-    // Fallback: emails on/after lines that mention permanent delivery failure.
+    // Fallback: emails on/after lines that mention delivery failure or delay.
     const lines = raw.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       const nearby = `${lines[i - 1] || ''} ${line} ${lines[i + 1] || ''}`;
       if (
-        !/(failed permanently|delivery to the following recipient|final-recipient|mailbox not found|user unknown|undeliverable)/i.test(
+        !/(failed permanently|delivery to the following recipient|delivering your message to|delivery incomplete|final-recipient|mailbox not found|user unknown|undeliverable|temporary problem)/i.test(
           nearby
         )
       ) {
