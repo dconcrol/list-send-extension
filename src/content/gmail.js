@@ -2032,17 +2032,45 @@
       '';
     if (attr) return `id:${attr}`;
     if (row.id) return `dom:${row.id}`;
-    const date =
-      row.querySelector('.xW span[title], .xW span[aria-label], td.xW span')?.getAttribute('title') ||
-      row.querySelector('.xW span[title], .xW span[aria-label], td.xW span')?.getAttribute('aria-label') ||
-      '';
-    // Do not include read/unread in the key — opening flips unread→read and would requeue the same row.
+    const date = gmailRowDateLabel(row);
     const text = (row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     return `row:${date}|${text}`;
   }
 
-  function isGmailUnreadRow(row) {
-    return Boolean(row && (row.classList.contains('zE') || row.querySelector('.yW .zF, span.zF')));
+  function gmailRowDateLabel(row) {
+    return (
+      row.querySelector('.xW span[title], td.xW span[title]')?.getAttribute('title') ||
+      row.querySelector('.xW span[aria-label], td.xW span[aria-label]')?.getAttribute('aria-label') ||
+      row.querySelector('.xW span[title], .xW span[aria-label], td.xW span')?.getAttribute('title') ||
+      row.querySelector('.xW, td.xW')?.textContent ||
+      ''
+    ).trim();
+  }
+
+  function gmailRowTimeMs(row) {
+    const label = gmailRowDateLabel(row);
+    const parsed = Date.parse(label);
+    if (!Number.isNaN(parsed)) return parsed;
+    // Relative labels like "4:12 PM" / "Nov 29" — treat as recent when unparsable.
+    return 0;
+  }
+
+  function listBounceRowsNewestFirst(SheetApi) {
+    return listBounceRows(SheetApi)
+      .map((row) => ({
+        row,
+        id: gmailRowStableId(row),
+        time: gmailRowTimeMs(row),
+        top: row.getBoundingClientRect().top,
+        dateLabel: gmailRowDateLabel(row)
+      }))
+      .sort((a, b) => {
+        // Newest → oldest by timestamp; tie-break by screen position (higher = newer in Gmail).
+        if (a.time && b.time && a.time !== b.time) return b.time - a.time;
+        if (a.time && !b.time) return -1;
+        if (!a.time && b.time) return 1;
+        return a.top - b.top;
+      });
   }
 
   async function scanBounces(onProgress = () => {}) {
@@ -2051,34 +2079,35 @@
       throw new Error('Bounce parser is not loaded.');
     }
     await waitUntilGmailReady(onProgress);
-    onProgress('Searching Delivery Status Notification…');
+    onProgress('Searching Delivery Status Notification (newest first)…');
+    // Gmail returns newest-first by default; keep the query time-ordered.
     await runGmailSearch('subject:("Delivery Status Notification")', onProgress);
     await sleep(800);
+
+    // Start at the top of results (newest).
+    const scroller0 = bounceListScroller();
+    if (scroller0) {
+      scroller0.scrollTop = 0;
+      await sleep(300);
+    }
 
     const found = new Set();
     const seenRowIds = new Set();
     const seenBodies = new Set();
     let openedOk = 0;
     let attempted = 0;
-    const maxMessages = 50;
+    const maxMessages = 100;
     let previousBody = '';
     let idlePasses = 0;
 
-    onProgress('Opening unread and read bounce messages…');
+    onProgress('Scanning newest → oldest…');
 
-    while (openedOk < maxMessages && attempted < maxMessages + 15 && idlePasses < 5) {
-      const rows = listBounceRows(SheetApi);
-      const unread = rows.filter((row) => isGmailUnreadRow(row));
-      const read = rows.filter((row) => !isGmailUnreadRow(row));
-      // Unread first, then read — both are required.
-      const ordered = [...unread, ...read];
-      const next = ordered.find((row) => {
-        const id = gmailRowStableId(row);
-        return id && !seenRowIds.has(id);
-      });
+    while (openedOk < maxMessages && attempted < maxMessages + 20 && idlePasses < 6) {
+      const ordered = listBounceRowsNewestFirst(SheetApi);
+      const next = ordered.find((item) => item.id && !seenRowIds.has(item.id));
 
       onProgress(
-        `Unread ${unread.length} · read ${read.length} · opened ${openedOk} · ${found.size} addresses`
+        `Newest→oldest · opened ${openedOk}/${maxMessages} · ${found.size} addresses · visible ${ordered.length}`
       );
 
       if (!next) {
@@ -2086,8 +2115,9 @@
         const scroller = bounceListScroller();
         if (scroller) {
           const before = scroller.scrollTop;
-          scroller.scrollTop = Math.min(scroller.scrollTop + 720, scroller.scrollHeight);
-          await sleep(320);
+          // Scroll down to load older messages.
+          scroller.scrollTop = Math.min(scroller.scrollTop + 800, scroller.scrollHeight);
+          await sleep(350);
           if (scroller.scrollTop !== before) idlePasses = 0;
         } else {
           await sleep(250);
@@ -2095,15 +2125,14 @@
         continue;
       }
 
-      const rowId = gmailRowStableId(next);
-      seenRowIds.add(rowId);
+      seenRowIds.add(next.id);
       attempted += 1;
-      const kind = isGmailUnreadRow(next) ? 'unread' : 'read';
-      onProgress(`Opening ${kind} ${attempted}…`);
+      const when = next.dateLabel || 'unknown time';
+      onProgress(`Opening ${attempted} (${when})…`);
 
-      const body = await openGmailRow(next, previousBody);
+      const body = await openGmailRow(next.row, previousBody);
       if (!body || gmailNoMailSelected()) {
-        onProgress(`Could not open ${kind} message ${attempted}, continuing…`);
+        onProgress(`Could not open message ${attempted} (${when}), continuing…`);
         await sleep(180);
         continue;
       }
@@ -2112,11 +2141,8 @@
       openedOk += 1;
       idlePasses = 0;
 
-      let emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body));
-      // Body fingerprint uses extracted emails when possible so different recipients are never collapsed.
-      const bodyKey =
-        emails.join('|') ||
-        body.replace(/\s+/g, ' ').trim().slice(0, 320);
+      const emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body));
+      const bodyKey = emails.join('|') || body.replace(/\s+/g, ' ').trim().slice(0, 320);
       if (seenBodies.has(bodyKey) && emails.length) {
         onProgress(`Opened ${openedOk} · ${found.size} unique addresses`);
         await sleep(120);
@@ -2125,15 +2151,11 @@
       seenBodies.add(bodyKey);
 
       emails.forEach((email) => found.add(email));
-      if (!emails.length) {
-        onProgress(
-          `Opened ${openedOk} (${kind}) · no address in body · ${found.size} total`
-        );
-      } else {
-        onProgress(
-          `Opened ${openedOk} (${kind}) · ${found.size} address${found.size === 1 ? '' : 'es'}`
-        );
-      }
+      onProgress(
+        emails.length
+          ? `Opened ${openedOk} (${when}) · ${found.size} address${found.size === 1 ? '' : 'es'}`
+          : `Opened ${openedOk} (${when}) · no address in body · ${found.size} total`
+      );
       await sleep(160);
     }
 
@@ -2141,7 +2163,7 @@
     onProgress(
       `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
         openedOk === 1 ? '' : 's'
-      }.`
+      } (newest → oldest).`
     );
     return { emails, scanned: openedOk, attempted };
   }
