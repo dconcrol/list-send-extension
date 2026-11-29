@@ -1298,7 +1298,7 @@
 
   async function openPrivateRow(row, previousBody = '') {
     row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(120);
+    await sleep(150);
     const host = document.getElementById('cvlist-host');
     const prev = host ? host.style.pointerEvents : '';
     if (host) host.style.pointerEvents = 'none';
@@ -1310,18 +1310,25 @@
     }
     await waitFor(() => {
       const body = privateOpenMessageBody();
-      if (body.length < 20) return false;
-      if (!/failed permanently|delivery to the following|final-recipient|undeliverable|delivery status/i.test(body)) {
-        return false;
-      }
+      if (body.length < 40) return false;
+      if (!/failed permanently\s*:|delivering your message to/i.test(body)) return false;
       if (previousBody && body === previousBody) return false;
       return true;
     }, {
-      timeoutMs: 6500,
-      intervalMs: 150,
+      timeoutMs: 10000,
+      intervalMs: 200,
       label: 'opened bounce message'
     }).catch(() => null);
-    await sleep(150);
+    await sleep(350);
+    await waitFor(() => {
+      const SheetApi = Sheet();
+      const body = privateOpenMessageBody();
+      return SheetApi && SheetApi.extractBounceRecipients(body).length > 0;
+    }, {
+      timeoutMs: 2500,
+      intervalMs: 200,
+      label: 'failed address text'
+    }).catch(() => null);
     return privateOpenMessageBody();
   }
 
@@ -1382,15 +1389,12 @@
         onProgress('Stopping…');
         break;
       }
-      if (!body) {
-        onProgress(`Could not open message ${scanned}, skipping…`);
-        consecutiveMisses += 1;
-        continue;
-      }
-      if (
-        !SheetApi.isBounceMessageMeta({ subject: body, snippet: body }) &&
-        !/failed permanently|final-recipient|undeliverable|delivery status/i.test(body)
-      ) {
+      const extracted = body ? SheetApi.extractBounceRecipients(body) : [];
+      if (!body || !extracted.length) {
+        onProgress(
+          `Could not read failed address in message ${scanned}, continuing…`,
+          { emails: [...found].sort(), scanned: openedOk }
+        );
         consecutiveMisses += 1;
         continue;
       }
@@ -1398,9 +1402,9 @@
       consecutiveMisses = 0;
       previousBody = body;
       openedOk += 1;
-      SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
+      extracted.forEach((email) => found.add(email));
       const live = [...found].sort();
-      onProgress(`Opened ${openedOk} · ${found.size} address${found.size === 1 ? '' : 'es'}`, {
+      onProgress(`Opened ${openedOk} · ${found.size} failed address${found.size === 1 ? '' : 'es'}`, {
         emails: live,
         scanned: openedOk
       });

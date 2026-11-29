@@ -1982,9 +1982,27 @@
     }
   }
 
+  function gmailMessageStillLoading() {
+    const main = document.querySelector('div[role="main"]');
+    if (!main || main.closest?.('#cvlist-host')) return false;
+    if (main.querySelector('[role="progressbar"]')) return true;
+    if (main.querySelector('.aZm, .loading')) return true;
+    return false;
+  }
+
+  function gmailBodyReady(previousBody = '') {
+    if (gmailNoMailSelected()) return false;
+    if (gmailMessageStillLoading()) return false;
+    const body = gmailOpenMessageBody();
+    if (body.length < 40) return false;
+    if (previousBody && body === previousBody) return false;
+    // Must contain the failed-address section, not just any loaded chrome.
+    return /failed permanently\s*:|delivering your message to/i.test(body);
+  }
+
   async function openGmailRow(row, previousBody = '') {
     row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(120);
+    await sleep(150);
     const clickable =
       row.querySelector('span.bog, .y6 span.bqe, span.bqe, .y6, td.a4W, .xT, .yX') ||
       row.querySelector('td.xY') ||
@@ -1993,32 +2011,33 @@
 
     await trustedActivate(clickable);
 
-    const opened = await waitFor(() => {
-      if (gmailNoMailSelected()) return false;
-      const body = gmailOpenMessageBody();
-      if (body.length < 20) return false;
-      if (previousBody && body === previousBody) return false;
-      return true;
-    }, {
-      timeoutMs: 6500,
-      intervalMs: 150,
+    let opened = await waitFor(() => gmailBodyReady(previousBody), {
+      timeoutMs: 10000,
+      intervalMs: 200,
       label: 'opened bounce message'
     }).catch(() => null);
 
     if (!opened) {
       await trustedActivate(row);
-      await waitFor(() => {
-        if (gmailNoMailSelected()) return false;
-        const body = gmailOpenMessageBody();
-        return body.length > 20 && (!previousBody || body !== previousBody);
-      }, {
-        timeoutMs: 4500,
-        intervalMs: 150,
+      opened = await waitFor(() => gmailBodyReady(previousBody), {
+        timeoutMs: 8000,
+        intervalMs: 200,
         label: 'opened bounce message retry'
       }).catch(() => null);
     }
 
-    await sleep(180);
+    // Give the failed address line a moment to paint (often one line below the phrase).
+    await sleep(350);
+    await waitFor(() => {
+      const body = gmailOpenMessageBody();
+      const SheetApi = Sheet();
+      return SheetApi && SheetApi.extractBounceRecipients(body).length > 0;
+    }, {
+      timeoutMs: 2500,
+      intervalMs: 200,
+      label: 'failed address text'
+    }).catch(() => null);
+
     return gmailOpenMessageBody();
   }
 
@@ -2151,8 +2170,12 @@
         onProgress('Stopping…');
         break;
       }
-      if (!body || gmailNoMailSelected()) {
-        onProgress(`Could not open message ${attempted} (${when}), continuing…`);
+      const emails = body ? excludeOwnMailbox(SheetApi.extractBounceRecipients(body)) : [];
+      if (!body || gmailNoMailSelected() || !emails.length) {
+        onProgress(`Waiting for failed address failed (${when}), continuing…`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
         await sleep(180);
         continue;
       }
@@ -2161,10 +2184,12 @@
       openedOk += 1;
       idlePasses = 0;
 
-      const emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body));
-      const bodyKey = emails.join('|') || body.replace(/\s+/g, ' ').trim().slice(0, 320);
-      if (seenBodies.has(bodyKey) && emails.length) {
-        onProgress(`Opened ${openedOk} · ${found.size} unique addresses`);
+      const bodyKey = emails.join('|');
+      if (seenBodies.has(bodyKey)) {
+        onProgress(`Opened ${openedOk} · ${found.size} unique failed addresses`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
         await sleep(120);
         continue;
       }
@@ -2172,12 +2197,10 @@
 
       emails.forEach((email) => found.add(email));
       const live = [...found].sort();
-      onProgress(
-        emails.length
-          ? `Opened ${openedOk} (${when}) · ${found.size} address${found.size === 1 ? '' : 'es'}`
-          : `Opened ${openedOk} (${when}) · no address in body · ${found.size} total`,
-        { emails: live, scanned: openedOk }
-      );
+      onProgress(`Opened ${openedOk} (${when}) · ${found.size} failed address${found.size === 1 ? '' : 'es'}`, {
+        emails: live,
+        scanned: openedOk
+      });
       await sleep(160);
     }
 
