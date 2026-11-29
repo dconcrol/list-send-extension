@@ -1907,13 +1907,6 @@
     return bodies.map((el) => el.innerText || el.textContent || '').join('\n').trim();
   }
 
-  function bounceFingerprint(SheetApi, text) {
-    const emails = SheetApi.extractBounceRecipients(text || '').join('|');
-    if (emails) return `e:${emails}`;
-    const raw = String(text || '').replace(/\s+/g, ' ').trim();
-    return `b:${raw.slice(0, 80)}|${raw.slice(-80)}|${raw.length}`;
-  }
-
   function listBounceRows(SheetApi) {
     return gmailMessageRows()
       .map((row, index) => ({ row, index, meta: gmailRowMeta(row, index) }))
@@ -1923,9 +1916,9 @@
       );
   }
 
-  async function openGmailRow(row, SheetApi, previousFp = '') {
+  async function openGmailRow(row, previousEmails = '') {
     row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    await sleep(40);
+    await sleep(80);
     const clickable =
       row.querySelector('.xY, .yX, .bog, .y6, td.a4W, td.yX') ||
       row;
@@ -1933,13 +1926,17 @@
     await waitFor(() => {
       const body = gmailOpenMessageBody();
       if (body.length < 20) return false;
-      if (!previousFp) return true;
-      return bounceFingerprint(SheetApi, body) !== previousFp;
+      if (!/failed permanently|final-recipient|undeliverable|delivery status/i.test(body)) return false;
+      if (!previousEmails) return true;
+      const SheetApi = Sheet();
+      const now = (SheetApi.extractBounceRecipients(body) || []).join('|');
+      return now !== previousEmails;
     }, {
-      timeoutMs: 3500,
-      intervalMs: 80,
+      timeoutMs: 5000,
+      intervalMs: 120,
       label: 'opened bounce message'
     }).catch(() => null);
+    await sleep(150);
     return gmailOpenMessageBody();
   }
 
@@ -1950,22 +1947,22 @@
     }
     await waitUntilGmailReady(onProgress);
     await runGmailSearch(
-      'from:(mailer-daemon OR "mail delivery subsystem" OR postmaster) OR subject:(undeliverable OR "delivery status" OR "returned mail" OR "delivery failure")',
+      'subject:("Delivery Status Notification") OR from:(mailer-daemon OR "mail delivery subsystem")',
       onProgress
     );
-    await sleep(400);
+    await sleep(500);
 
     const found = new Set();
     let scanned = 0;
     const maxMessages = 50;
-    const processedFp = new Set();
+    const seenEmails = new Set();
     const clickedTops = new Set();
-    let previousFp = bounceFingerprint(SheetApi, gmailOpenMessageBody());
+    let previousEmails = (SheetApi.extractBounceRecipients(gmailOpenMessageBody()) || []).join('|');
     let idlePasses = 0;
 
-    onProgress('Reading bounce messages…');
+    onProgress('Opening each bounce message…');
 
-    for (let pass = 0; pass < 40 && scanned < maxMessages; pass += 1) {
+    for (let pass = 0; pass < 60 && scanned < maxMessages; pass += 1) {
       const items = listBounceRows(SheetApi);
       let progress = false;
 
@@ -1974,23 +1971,25 @@
         const top = Math.round(item.row.getBoundingClientRect().top);
         const clickKey = `${top}:${item.index}`;
         if (clickedTops.has(clickKey)) continue;
-
         clickedTops.add(clickKey);
-        const body = await openGmailRow(item.row, SheetApi, previousFp);
-        const text = body || item.meta.text || '';
-        const fp = bounceFingerprint(SheetApi, text);
-        previousFp = fp;
 
-        if (processedFp.has(fp)) continue;
-        processedFp.add(fp);
         scanned += 1;
-        progress = true;
+        onProgress(`Opening bounce ${scanned}…`);
+        const body = await openGmailRow(item.row, previousEmails);
+        const text = body || '';
+        const emails = SheetApi.extractBounceRecipients(text);
+        previousEmails = emails.join('|');
 
-        SheetApi.extractBounceRecipients(`${item.meta.from}\n${item.meta.subject}\n${text}`).forEach((email) =>
-          found.add(email)
-        );
-        onProgress(`Found ${found.size} address${found.size === 1 ? '' : 'es'} · ${scanned} messages`);
-        await sleep(50);
+        let added = 0;
+        for (const email of emails) {
+          if (seenEmails.has(email)) continue;
+          seenEmails.add(email);
+          found.add(email);
+          added += 1;
+        }
+        if (added) progress = true;
+        onProgress(`Found ${found.size} address${found.size === 1 ? '' : 'es'} · opened ${scanned}`);
+        await sleep(120);
       }
 
       if (progress) {
@@ -2006,7 +2005,7 @@
         const before = scroller.scrollTop;
         scroller.scrollTop = Math.min(scroller.scrollTop + 720, scroller.scrollHeight);
         clickedTops.clear();
-        await sleep(220);
+        await sleep(280);
         if (scroller.scrollTop !== before) {
           idlePasses = 0;
           continue;
@@ -2017,10 +2016,8 @@
 
     if (!found.size) {
       const openBody = gmailOpenMessageBody();
-      if (openBody) {
-        SheetApi.extractBounceRecipients(openBody).forEach((email) => found.add(email));
-        if (found.size) scanned = Math.max(scanned, 1);
-      }
+      SheetApi.extractBounceRecipients(openBody).forEach((email) => found.add(email));
+      if (found.size) scanned = Math.max(scanned, 1);
     }
 
     const emails = [...found].sort();

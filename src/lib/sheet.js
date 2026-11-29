@@ -388,35 +388,40 @@
       found.add(email);
     };
 
+    // Gmail / common MTA: "Delivery to the following recipient failed permanently:" then the address.
+    // \s* matches spaces or a newline between the colon and the email.
+    const primary =
+      /Delivery to the following recipient failed permanently:\s*<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi;
+    let match;
+    while ((match = primary.exec(raw))) add(match[1]);
+    if (found.size) return [...found].sort();
+
     const patterns = [
       /Final-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
       /Original-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
       /(?:X-Failed-Recipients|Failed[- ]Recipient):\s*([^\s<>]+@[^\s<>]+)/gi,
-      /(?:To|Recipient):\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /(?:was not delivered to|could not be delivered to|failed permanently for|delivery to)\s*:?\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /(?:The following address(?:es)? failed|The following recipients? failed)[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /Delivery to the following recipient[^\n]*\n+\s*<?([^\s<>]+@[^\s<>]+)>?/gi
+      /(?:was not delivered to|could not be delivered to|failed permanently for)\s*:?\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /(?:The following address(?:es)? failed|The following recipients? failed)[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi
     ];
     for (const re of patterns) {
-      let match;
       while ((match = re.exec(raw))) add(match[1]);
     }
+    if (found.size) return [...found].sort();
 
-    // Fallback: emails near bounce language (including the next line after the phrase).
+    // Fallback: emails on/after lines that mention permanent delivery failure.
     const lines = raw.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       const nearby = `${lines[i - 1] || ''} ${line} ${lines[i + 1] || ''}`;
       if (
-        !/(undeliverable|not delivered|delivery status|delivery to the following|permanent failure|mailbox unavailable|user unknown|does not exist|rejected|failed recipient|final-recipient)/i.test(
+        !/(failed permanently|delivery to the following recipient|final-recipient|mailbox not found|user unknown|undeliverable)/i.test(
           nearby
         )
       ) {
         continue;
       }
-      const emails = `${line} ${lines[i + 1] || ''}`.match(
-        /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
-      ) || [];
+      const emails =
+        `${line} ${lines[i + 1] || ''}`.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
       emails.forEach(add);
     }
 
