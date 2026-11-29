@@ -1286,10 +1286,11 @@
     let scanned = 0;
     const maxMessages = 50;
     const seenKeys = new Set();
-    let emptyPasses = 0;
+    const needsOpen = [];
     let usedFallback = false;
 
-    for (let pass = 0; pass < 12 && scanned < maxMessages; pass += 1) {
+    onProgress('Scanning bounce list…');
+    for (let pass = 0; pass < 8 && seenKeys.size < maxMessages; pass += 1) {
       let rows = privateMessageRows().filter((row) => {
         const meta = privateRowMeta(row);
         if (!meta.key || seenKeys.has(meta.key)) return false;
@@ -1307,42 +1308,52 @@
       }
 
       if (!rows.length) {
-        emptyPasses += 1;
-        if (emptyPasses >= 2) break;
         const scroller =
           document.querySelector('.spm-message-list, .spm-mail-list, [data-zid*="messageList" i], [role="list"]') ||
           null;
         if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
-          scroller.scrollTop = Math.min(scroller.scrollTop + 600, scroller.scrollHeight);
-          await sleep(450);
+          const before = scroller.scrollTop;
+          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
+          await sleep(250);
+          if (scroller.scrollTop === before) break;
           continue;
         }
         break;
       }
-      emptyPasses = 0;
 
-      const row = rows[0];
-      const meta = privateRowMeta(row);
-      if (!meta.key || seenKeys.has(meta.key)) continue;
-      seenKeys.add(meta.key);
-      scanned += 1;
-      onProgress(`Reading bounce ${scanned}…`);
+      for (const row of rows) {
+        if (seenKeys.size >= maxMessages) break;
+        const meta = privateRowMeta(row);
+        if (!meta.key || seenKeys.has(meta.key)) continue;
+        seenKeys.add(meta.key);
+        scanned += 1;
+        const before = found.size;
+        SheetApi.extractBounceRecipients(`${meta.from}\n${meta.subject}\n${meta.text}`).forEach((email) =>
+          found.add(email)
+        );
+        if (found.size === before) needsOpen.push(row);
+        else onProgress(`List hit ${found.size} · ${scanned} messages`);
+      }
+    }
+
+    for (let i = 0; i < needsOpen.length && i < maxMessages; i += 1) {
+      const row = needsOpen[i];
+      onProgress(`Opening bounce ${i + 1}/${needsOpen.length}…`);
       try {
         await openPrivateRow(row);
-        const body = privateOpenMessageBody() || meta.text;
+        const body = privateOpenMessageBody() || privateRowMeta(row).text;
         if (
           usedFallback &&
           !SheetApi.isBounceMessageMeta({ subject: body, snippet: body }) &&
           !/final-recipient|undeliverable|delivery status/i.test(body)
         ) {
-          await randDelay(150, 300);
           continue;
         }
         SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
       } catch {
         /* continue */
       }
-      await randDelay(200, 450);
+      await sleep(120);
     }
 
     const emails = [...found].sort();
