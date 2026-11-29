@@ -1153,7 +1153,10 @@
     }
     state.bouncesLoading = true;
     state.bouncesError = '';
+    state.bounces = [];
+    state.bouncesScanned = 0;
     state.bouncesStatus = 'Starting scan…';
+    void persistBounces();
     render();
     try {
       await mail.waitUntilGmailReady((msg) => {
