@@ -1906,29 +1906,31 @@
       if (text.length > 12) parts.push(text);
     };
 
+    // Prefer the message body only (not the header To:/Cc: strip).
     for (const el of document.querySelectorAll(
-      'div.a3s.aiL, div.a3s, .ii.gt div.a3s, [data-message-id] .a3s, div[role="listitem"] .a3s, .adn .a3s, .ii.gt'
+      'div.a3s.aiL, div.a3s, .ii.gt div.a3s, [data-message-id] .a3s, div[role="listitem"] .a3s, .adn .a3s'
     )) {
       pushText(el);
     }
 
-    // Reading-pane fallback: whole open-message region (includes Delay/Failure copy).
-    if (!parts.length) {
+    let text = parts.join('\n').trim();
+    if (/failed permanently|delivering your message to/i.test(text)) return text;
+
+    // Fallback: broader message region, but drop header-looking To:/Cc: lines.
+    pushText(document.querySelector('.ii.gt'));
+    text = parts.join('\n').trim();
+    if (!text) {
       pushText(
         document.querySelector('div[role="main"] .nH.if, div[role="main"] .AO .nH.aNw, div[role="main"] .aeJ')
       );
+      text = parts.join('\n').trim();
     }
 
-    // Last resort: any visible mailto in the main pane.
-    if (!parts.length || !/delivering your message to|failed permanently|delivery incomplete/i.test(parts.join('\n'))) {
-      const mailtos = [...document.querySelectorAll('div[role="main"] a[href^="mailto:"]')]
-        .filter((el) => visible(el) && !el.closest('#cvlist-host'))
-        .map((el) => el.getAttribute('href') || el.textContent || '')
-        .join('\n');
-      if (mailtos) parts.push(mailtos);
-    }
-
-    return parts.join('\n').trim();
+    return text
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*(to|cc|bcc)\s*:/i.test(line))
+      .join('\n')
+      .trim();
   }
 
   function listBounceRows(SheetApi) {

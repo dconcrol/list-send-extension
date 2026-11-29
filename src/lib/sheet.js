@@ -396,7 +396,14 @@
     return '';
   }
 
+  function firstEmailIn(text) {
+    const match = String(text || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+    return match ? normalizeBounceCapture(match[0]) : '';
+  }
+
   function extractBounceRecipients(text) {
+    // Only the *failed* address (after failed permanently / delivering your message to).
+    // Never treat the DSN To:/mailbox recipient as a bounce hit.
     const raw = String(text || '')
       .replace(/\u00a0/g, ' ')
       .replace(/[\u200B-\u200D\uFEFF]/g, '');
@@ -406,42 +413,47 @@
       if (email) found.add(email);
     };
 
-    // Failure + Delay phrasing (Gmail Mail Delivery Subsystem).
-    const primary = [
+    // Line-oriented parse: most reliable for Gmail's Failure/Delay layout.
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/failed permanently\s*:/i.test(line)) {
+        const after = line.split(/failed permanently\s*:/i)[1] || '';
+        const email =
+          firstEmailIn(after) ||
+          firstEmailIn(lines[i + 1] || '') ||
+          firstEmailIn(lines[i + 2] || '');
+        if (email) add(email);
+        continue;
+      }
+      if (/delivering your message to/i.test(line)) {
+        const after = line.split(/delivering your message to/i)[1] || '';
+        const email = firstEmailIn(after) || firstEmailIn(lines[i + 1] || '');
+        if (email) add(email);
+      }
+    }
+    if (found.size) return [...found].sort();
+
+    // Same-line / compact HTML (newlines flattened to spaces).
+    const compact = [
       /Delivery to the following recipient failed permanently:\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /(?:temporary problem|problem) delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /Delivery incomplete[\s\S]{0,200}?to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /failed permanently[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi
+      /failed permanently:\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi
     ];
     let match;
-    for (const re of primary) {
+    for (const re of compact) {
       while ((match = re.exec(raw))) add(match[1]);
     }
     if (found.size) return [...found].sort();
 
-    const patterns = [
+    // RFC DSN headers only (still the failed recipient, not To:).
+    const headers = [
       /Final-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
       /Original-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
-      /(?:X-Failed-Recipients|Failed[- ]Recipient):\s*([^\s<>]+@[^\s<>]+)/gi,
-      /(?:was not delivered to|could not be delivered to|failed permanently for)\s*:?\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /(?:The following address(?:es)? failed|The following recipients? failed)[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi
+      /(?:X-Failed-Recipients|Failed[- ]Recipient):\s*([^\s<>]+@[^\s<>]+)/gi
     ];
-    for (const re of patterns) {
+    for (const re of headers) {
       while ((match = re.exec(raw))) add(match[1]);
-    }
-    if (found.size) return [...found].sort();
-
-    // Fallback: any email near DSN language in the visible body.
-    if (
-      /(delivery status notification|delivery incomplete|failed permanently|delivering your message to|mail delivery subsystem|final-recipient|mailbox not found|temporary problem)/i.test(
-        raw
-      )
-    ) {
-      const emails = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
-      for (const email of emails) {
-        add(email);
-      }
     }
 
     return [...found].sort();
