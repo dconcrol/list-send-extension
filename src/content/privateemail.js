@@ -1350,22 +1350,30 @@
     const withPhrase = candidates.filter((t) =>
       /failed permanently\s*:|delivering your message to/i.test(t)
     );
+    // Prefer the smallest block that still looks like one DSN (longest parents
+    // often include many messages and inflate the bounce list).
     if (withPhrase.length) {
-      withPhrase.sort((a, b) => b.length - a.length);
-      return withPhrase[0];
+      withPhrase.sort((a, b) => a.length - b.length);
+      const SheetApi = Sheet();
+      const withEmail = withPhrase.find(
+        (t) => t.length < 12000 && SheetApi && SheetApi.extractBounceRecipients(t).length > 0
+      );
+      return withEmail || withPhrase.find((t) => t.length < 12000) || withPhrase[0];
     }
 
     // Last resort: any visible block on the page that contains the DSN phrase.
+    let best = '';
     for (const root of roots) {
       const all = root.body ? [root.body, ...queryAllDeep(root, 'div, section, article, pre, td')] : [];
       for (const el of all) {
         if (el.ownerDocument === document && !visible(el)) continue;
         const text = textFromNode(el);
-        if (text.length < 40 || text.length > 200000) continue;
-        if (/failed permanently\s*:|delivering your message to/i.test(text)) return text;
+        if (text.length < 40 || text.length > 12000) continue;
+        if (!/failed permanently\s*:|delivering your message to/i.test(text)) continue;
+        if (!best || text.length < best.length) best = text;
       }
     }
-    return candidates.sort((a, b) => b.length - a.length)[0] || '';
+    return best || '';
   }
 
   async function openPrivateRow(row, previousBody = '') {
@@ -1409,6 +1417,14 @@
     return privateOpenMessageBody();
   }
 
+  function privateListScroller() {
+    return (
+      document.querySelector(
+        '.spm-message-list, .spm-mail-list, [data-zid*="messageList" i], [data-zid*="MessageList" i], [role="list"]'
+      ) || null
+    );
+  }
+
   async function scanBounces(onProgress = () => {}, shouldStop = () => false) {
     const SheetApi = Sheet();
     if (!SheetApi || typeof SheetApi.extractBounceRecipients !== 'function') {
@@ -1425,93 +1441,118 @@
     if (shouldStop()) return { emails: [], scanned: 0, attempted: 0, stopped: true };
 
     const found = new Set();
-    let scanned = 0;
+    const seenRowIds = new Set();
+    let attempted = 0;
+    let matched = 0;
     let openedOk = 0;
+    let snippetHits = 0;
     let stopped = false;
-    const maxMessages = 50;
+    const maxMessages = 200;
     let previousBody = '';
-    let consecutiveMisses = 0;
+    let idlePasses = 0;
 
-    function bounceRows() {
-      return privateMessageRows().filter((row) => SheetApi.isBounceMessageMeta(privateRowMeta(row)));
+    const scroller0 = privateListScroller();
+    if (scroller0) {
+      scroller0.scrollTop = 0;
+      await sleep(250);
     }
 
-    let rows = bounceRows();
-    onProgress(
-      rows.length
-        ? `Found ${rows.length} bounce message${rows.length === 1 ? '' : 's'} · opening each…`
-        : 'No bounce rows visible yet…'
-    );
+    onProgress('Scanning list previews first; opening only when needed…');
 
-    for (let index = 0; index < maxMessages && consecutiveMisses < 4; index += 1) {
+    while (matched < maxMessages && attempted < maxMessages + 40 && idlePasses < 8) {
       if (shouldStop()) {
         stopped = true;
         onProgress('Stopping…');
         break;
       }
-      rows = bounceRows();
-      if (!rows.length && index === 0) rows = privateMessageRows().slice(0, 30);
-      if (!rows.length) {
-        consecutiveMisses += 1;
-        await sleep(250);
-        continue;
-      }
 
-      const row = rows[Math.min(index, rows.length - 1)];
-      scanned += 1;
-      onProgress(`Opening ${scanned}/${Math.min(Math.max(rows.length, scanned), maxMessages)}…`);
-      const body = await openPrivateRow(row, previousBody);
-      if (shouldStop()) {
-        stopped = true;
-        onProgress('Stopping…');
-        break;
-      }
-      const extracted = body ? SheetApi.extractBounceRecipients(body) : [];
-      if (!body || !extracted.length) {
-        onProgress(
-          `Could not read failed address in message ${scanned}, continuing…`,
-          { emails: [...found].sort(), scanned: openedOk }
-        );
-        consecutiveMisses += 1;
-        continue;
-      }
+      let rows = privateMessageRows().filter((row) => SheetApi.isBounceMessageMeta(privateRowMeta(row)));
+      if (!rows.length) rows = privateMessageRows().slice(0, 40);
 
-      consecutiveMisses = 0;
-      previousBody = body;
-      openedOk += 1;
-      extracted.forEach((email) => found.add(email));
-      const live = [...found].sort();
-      onProgress(`Opened ${openedOk} · ${found.size} failed address${found.size === 1 ? '' : 'es'}`, {
-        emails: live,
-        scanned: openedOk
+      const next = rows.find((row) => {
+        const id = privateRowStableId(row);
+        return id && !seenRowIds.has(id);
       });
-      await sleep(120);
 
-      if (index >= rows.length - 1) {
-        const scroller =
-          document.querySelector('.spm-message-list, .spm-mail-list, [data-zid*="messageList" i], [role="list"]') ||
-          null;
-        if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
+      onProgress(
+        `Scanned ${matched}/${maxMessages} · ${found.size} failed · opened ${openedOk} · visible ${rows.length}`
+      );
+
+      if (!next) {
+        idlePasses += 1;
+        const scroller = privateListScroller();
+        if (scroller) {
           const before = scroller.scrollTop;
-          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
-          await sleep(280);
-          if (scroller.scrollTop === before) break;
-        } else break;
+          scroller.scrollTop = Math.min(scroller.scrollTop + 900, scroller.scrollHeight);
+          await sleep(320);
+          if (scroller.scrollTop !== before) idlePasses = 0;
+        } else {
+          await sleep(250);
+        }
+        continue;
       }
+
+      const rowId = privateRowStableId(next);
+      seenRowIds.add(rowId);
+      attempted += 1;
+
+      // Prefer list/snippet text — no open when the failed address is already visible.
+      const meta = privateRowMeta(next);
+      let extracted = SheetApi.extractBounceRecipients(
+        [meta.snippet, meta.text, meta.subject].filter(Boolean).join('\n')
+      );
+      let fromSnippet = extracted.length > 0;
+
+      if (!fromSnippet) {
+        onProgress(`Opening message ${attempted} for full DSN…`);
+        const body = await openPrivateRow(next, previousBody);
+        if (shouldStop()) {
+          stopped = true;
+          onProgress('Stopping…');
+          break;
+        }
+        extracted = body ? SheetApi.extractBounceRecipients(body) : [];
+        if (body && extracted.length) {
+          previousBody = body;
+          openedOk += 1;
+        }
+      } else {
+        snippetHits += 1;
+      }
+
+      if (!extracted.length) {
+        onProgress(`No failed address in message ${attempted}, continuing…`, {
+          emails: [...found].sort(),
+          scanned: matched
+        });
+        await sleep(80);
+        continue;
+      }
+
+      idlePasses = 0;
+      matched += 1;
+      extracted.forEach((email) => found.add(email));
+      onProgress(
+        fromSnippet
+          ? `Preview ${matched} · ${found.size} failed addresses (no open)`
+          : `Opened ${openedOk} · ${found.size} failed addresses`,
+        { emails: [...found].sort(), scanned: matched }
+      );
+      await sleep(fromSnippet ? 40 : 100);
     }
 
     const emails = [...found].sort();
     onProgress(
       stopped
-        ? `Stopped · ${emails.length} address${emails.length === 1 ? '' : 'es'} from ${openedOk} message${
-            openedOk === 1 ? '' : 's'
-          }.`
-        : `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
-            openedOk === 1 ? '' : 's'
-          }.`,
-      { emails, scanned: openedOk }
+        ? `Stopped · ${emails.length} address${emails.length === 1 ? '' : 'es'} from ${matched} message${
+            matched === 1 ? '' : 's'
+          } (${snippetHits} from preview, ${openedOk} opened).`
+        : `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${matched} message${
+            matched === 1 ? '' : 's'
+          } (${snippetHits} from preview, ${openedOk} opened).`,
+      { emails, scanned: matched }
     );
-    return { emails, scanned: openedOk, attempted: scanned, stopped };
+    return { emails, scanned: matched, attempted, opened: openedOk, snippetHits, stopped };
   }
 
   const api = {
