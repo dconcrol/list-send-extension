@@ -419,16 +419,19 @@
       const line = lines[i];
       if (/failed permanently\s*:/i.test(line)) {
         const after = line.split(/failed permanently\s*:/i)[1] || '';
-        const email =
-          firstEmailIn(after) ||
-          firstEmailIn(lines[i + 1] || '') ||
-          firstEmailIn(lines[i + 2] || '');
+        let email = firstEmailIn(after);
+        for (let j = 1; !email && j <= 6; j += 1) {
+          email = firstEmailIn(lines[i + j] || '');
+        }
         if (email) add(email);
         continue;
       }
       if (/delivering your message to/i.test(line)) {
         const after = line.split(/delivering your message to/i)[1] || '';
-        const email = firstEmailIn(after) || firstEmailIn(lines[i + 1] || '');
+        let email = firstEmailIn(after);
+        for (let j = 1; !email && j <= 4; j += 1) {
+          email = firstEmailIn(lines[i + j] || '');
+        }
         if (email) add(email);
       }
     }

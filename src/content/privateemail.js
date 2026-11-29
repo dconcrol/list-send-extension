@@ -1287,13 +1287,85 @@
     };
   }
 
+  function iframeDocs(root = document) {
+    const docs = [];
+    for (const frame of queryAllDeep(root, 'iframe')) {
+      try {
+        const doc = frame.contentDocument;
+        if (doc && doc.body) docs.push(doc);
+      } catch {
+        /* cross-origin */
+      }
+    }
+    return docs;
+  }
+
+  function textFromNode(node) {
+    if (!node) return '';
+    return String(node.innerText || node.textContent || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .trim();
+  }
+
   function privateOpenMessageBody() {
-    const body =
-      document.querySelector('.spm-email-viewer, .spm-conversation-viewer, [data-zid*="viewer" i], [data-zid*="messageBody" i]') ||
-      document.querySelector('[role="article"], .spm-message-body, .mail-message-body') ||
-      null;
-    if (!body || !visible(body)) return '';
-    return (body.innerText || body.textContent || '').trim();
+    const roots = [document, ...iframeDocs(document)];
+    const selectors = [
+      '.spm-email-viewer',
+      '.spm-conversation-viewer',
+      '.spm-message-body',
+      '.mail-message-body',
+      '[data-zid*="viewer" i]',
+      '[data-zid*="messageBody" i]',
+      '[data-zid*="MessageBody" i]',
+      '[data-zid*="mailView" i]',
+      '[role="article"]',
+      '.gb-message-body',
+      '.message-body',
+      '#messageBody',
+      '.mail-viewer',
+      '.msg-body'
+    ];
+
+    const candidates = [];
+    for (const root of roots) {
+      for (const sel of selectors) {
+        for (const el of queryAllDeep(root, sel)) {
+          if (!visible(el) && el.ownerDocument !== document) {
+            // iframe body may report 0 rects in some layouts; still take text
+          } else if (el.ownerDocument === document && !visible(el)) {
+            continue;
+          }
+          const text = textFromNode(el);
+          if (text.length >= 20) candidates.push(text);
+        }
+      }
+      // Same-origin iframe body as a whole (SpaceMail often renders DSN here).
+      if (root !== document && root.body) {
+        const text = textFromNode(root.body);
+        if (text.length >= 20) candidates.push(text);
+      }
+    }
+
+    const withPhrase = candidates.filter((t) =>
+      /failed permanently\s*:|delivering your message to/i.test(t)
+    );
+    if (withPhrase.length) {
+      withPhrase.sort((a, b) => b.length - a.length);
+      return withPhrase[0];
+    }
+
+    // Last resort: any visible block on the page that contains the DSN phrase.
+    for (const root of roots) {
+      const all = root.body ? [root.body, ...queryAllDeep(root, 'div, section, article, pre, td')] : [];
+      for (const el of all) {
+        if (el.ownerDocument === document && !visible(el)) continue;
+        const text = textFromNode(el);
+        if (text.length < 40 || text.length > 200000) continue;
+        if (/failed permanently\s*:|delivering your message to/i.test(text)) return text;
+      }
+    }
+    return candidates.sort((a, b) => b.length - a.length)[0] || '';
   }
 
   async function openPrivateRow(row, previousBody = '') {
@@ -1303,8 +1375,13 @@
     const prev = host ? host.style.pointerEvents : '';
     if (host) host.style.pointerEvents = 'none';
     try {
-      const ok = await trustedClick(row);
-      if (!ok) clickElement(row);
+      // Prefer the subject/title cell so we open the message, not only toggle a checkbox.
+      const openTarget =
+        row.querySelector(
+          'a, [data-zid*="subject" i], .spm-message-list-item__subject, .gb-list-item-subject, .subject'
+        ) || row;
+      const ok = await trustedClick(openTarget);
+      if (!ok) clickElement(openTarget);
     } finally {
       if (host) host.style.pointerEvents = prev || '';
     }
@@ -1315,17 +1392,17 @@
       if (previousBody && body === previousBody) return false;
       return true;
     }, {
-      timeoutMs: 10000,
+      timeoutMs: 12000,
       intervalMs: 200,
       label: 'opened bounce message'
     }).catch(() => null);
-    await sleep(350);
+    await sleep(250);
     await waitFor(() => {
       const SheetApi = Sheet();
       const body = privateOpenMessageBody();
       return SheetApi && SheetApi.extractBounceRecipients(body).length > 0;
     }, {
-      timeoutMs: 2500,
+      timeoutMs: 4000,
       intervalMs: 200,
       label: 'failed address text'
     }).catch(() => null);
