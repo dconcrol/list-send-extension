@@ -1186,17 +1186,26 @@
       });
       state.bounces = Array.isArray(result?.emails) ? result.emails : [];
       state.bouncesScanned = Number(result?.scanned) || 0;
+      const attempted = Number(result?.attempted) || state.bouncesScanned;
       state.bouncesStatus = `Found ${state.bounces.length} bounced address${
         state.bounces.length === 1 ? '' : 'es'
       } in ${state.bouncesScanned} message${state.bouncesScanned === 1 ? '' : 's'}.`;
       await persistBounces();
-      toast(
-        'ok',
-        'Scan complete',
-        state.bounces.length
-          ? `${state.bounces.length} unique address${state.bounces.length === 1 ? '' : 'es'}`
-          : 'No bounced recipients found'
-      );
+      if (state.bounces.length) {
+        toast('ok', 'Scan complete', `${state.bounces.length} unique address${state.bounces.length === 1 ? '' : 'es'}`);
+      } else if (attempted > 0 || state.bouncesScanned > 0) {
+        toast(
+          'err',
+          'No failed addresses parsed',
+          'Opened bounce messages but could not find “failed permanently” recipients.'
+        );
+      } else {
+        toast(
+          'err',
+          'Could not open bounce messages',
+          'Search for Delivery Status Notification, then try Scan bounces again.'
+        );
+      }
     } catch (err) {
       state.bouncesError = err.message || 'Scan failed.';
       toast('err', 'Scan failed', state.bouncesError);

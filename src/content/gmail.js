@@ -1882,7 +1882,7 @@
     });
   }
 
-  function gmailRowMeta(row, index = 0) {
+  function gmailRowMeta(row) {
     const text = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
     const from =
       row.querySelector('.yW span[email], .yW span[name], .bA4 span, .yP, .zF')?.getAttribute?.('email') ||
@@ -1890,9 +1890,7 @@
       '';
     const subject = row.querySelector('.bog, .y6 span, .bqe')?.textContent || '';
     const snippet = row.querySelector('.y2, .xT .y2')?.textContent || '';
-    const top = Math.round(row.getBoundingClientRect().top);
-    const key = `${row.id || ''}:${index}:${top}:${text.slice(0, 48)}`;
-    return { from, subject, snippet, text, key, top, index };
+    return { from, subject, snippet, text };
   }
 
   function gmailNoMailSelected() {
@@ -1909,58 +1907,96 @@
   }
 
   function listBounceRows(SheetApi) {
-    return gmailMessageRows()
-      .map((row, index) => ({ row, index, meta: gmailRowMeta(row, index) }))
-      .filter(
-        ({ meta }) =>
-          SheetApi.isBounceMessageMeta(meta) || SheetApi.isBounceMessageMeta({ subject: meta.text })
-      );
+    return gmailMessageRows().filter((row) => {
+      const meta = gmailRowMeta(row);
+      return SheetApi.isBounceMessageMeta(meta) || SheetApi.isBounceMessageMeta({ subject: meta.text });
+    });
   }
 
   function excludeOwnMailbox(emails) {
     const own = normalizeEmail(detectLoggedInEmail() || '');
-    return emails.filter((email) => {
+    return (emails || []).filter((email) => {
       if (!email) return false;
       if (own && emailsMatch(email, own)) return false;
       return true;
     });
   }
 
-  async function openGmailRow(row, previousEmails = '') {
+  function bounceListScroller() {
+    return (
+      document.querySelector('div[role="main"] .ae4 .PS, div[role="main"] .ae4, div.AO, div[gh="tl"]') ||
+      document.querySelector('div[role="main"]')
+    );
+  }
+
+  async function trustedActivate(el) {
+    if (!el) return false;
+    const host = document.getElementById('cvlist-host');
+    const prev = host ? host.style.pointerEvents : '';
+    if (host) host.style.pointerEvents = 'none';
+    try {
+      const ok = await trustedClickElement(el);
+      if (ok) return true;
+      try {
+        click(el);
+        return true;
+      } catch {
+        try {
+          el.click();
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    } finally {
+      if (host) host.style.pointerEvents = prev || '';
+    }
+  }
+
+  async function openGmailRow(row, previousBody = '') {
     row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(100);
+    await sleep(120);
     const clickable =
-      row.querySelector('span.bog, .y6 span.bqe, .y6, td.a4W, td.xY, .xT, .yX') ||
+      row.querySelector('span.bog, .y6 span.bqe, span.bqe, .y6, td.a4W, .xT, .yX') ||
+      row.querySelector('td.xY') ||
       row.querySelector('td') ||
       row;
-    try {
-      click(clickable);
-    } catch {
-      try {
-        clickable.click();
-      } catch {
-        /* ignore */
-      }
-    }
 
-    await waitFor(() => {
+    await trustedActivate(clickable);
+
+    const opened = await waitFor(() => {
       if (gmailNoMailSelected()) return false;
       const body = gmailOpenMessageBody();
-      if (body.length < 12) return false;
-      if (!/failed permanently|final-recipient|delivery to the following|undeliverable/i.test(body)) {
-        return body.length > 40;
+      if (body.length < 20) return false;
+      if (!/failed permanently|delivery to the following recipient|final-recipient|undeliverable/i.test(body)) {
+        return false;
       }
-      const SheetApi = Sheet();
-      const now = (SheetApi.extractBounceRecipients(body) || []).join('|');
-      if (!previousEmails) return true;
-      return now !== previousEmails || body.includes('@');
+      if (previousBody && body === previousBody) return false;
+      return true;
     }, {
-      timeoutMs: 6000,
+      timeoutMs: 6500,
       intervalMs: 150,
       label: 'opened bounce message'
     }).catch(() => null);
 
-    await sleep(200);
+    if (!opened) {
+      await trustedActivate(row);
+      await waitFor(() => {
+        if (gmailNoMailSelected()) return false;
+        const body = gmailOpenMessageBody();
+        return (
+          body.length > 20 &&
+          /failed permanently|delivery to the following recipient/i.test(body) &&
+          (!previousBody || body !== previousBody)
+        );
+      }, {
+        timeoutMs: 4500,
+        intervalMs: 150,
+        label: 'opened bounce message retry'
+      }).catch(() => null);
+    }
+
+    await sleep(180);
     return gmailOpenMessageBody();
   }
 
@@ -1970,102 +2006,97 @@
       throw new Error('Bounce parser is not loaded.');
     }
     await waitUntilGmailReady(onProgress);
-    onProgress('Searching bounce messages…');
-    await runGmailSearch(
-      'subject:("Delivery Status Notification") OR from:(mailer-daemon OR "mail delivery subsystem")',
-      onProgress
-    );
-    await sleep(700);
+    onProgress('Searching Delivery Status Notification…');
+    await runGmailSearch('subject:("Delivery Status Notification")', onProgress);
+    await sleep(800);
 
     const found = new Set();
     let scanned = 0;
+    let openedOk = 0;
     const maxMessages = 50;
-    const clickedKeys = new Set();
-    let previousEmails = '';
-    let idlePasses = 0;
+    let previousBody = '';
+    let consecutiveMisses = 0;
 
-    onProgress('Opening each bounce message…');
+    let rows = listBounceRows(SheetApi);
+    onProgress(
+      rows.length
+        ? `Found ${rows.length} bounce message${rows.length === 1 ? '' : 's'} · opening each…`
+        : 'No Delivery Status Notification rows visible yet…'
+    );
 
-    for (let pass = 0; pass < 80 && scanned < maxMessages; pass += 1) {
-      const items = listBounceRows(SheetApi);
-      onProgress(
-        items.length
-          ? `Found ${items.length} bounce row${items.length === 1 ? '' : 's'} · opening…`
-          : 'Looking for bounce rows…'
-      );
-
-      let progress = false;
-      for (const item of items) {
-        if (scanned >= maxMessages) break;
-        if (clickedKeys.has(item.meta.key)) continue;
-        clickedKeys.add(item.meta.key);
-
-        scanned += 1;
-        onProgress(`Opening bounce ${scanned}…`);
-        const body = await openGmailRow(item.row, previousEmails);
-        if (!body || gmailNoMailSelected()) {
-          onProgress(`Could not open bounce ${scanned}, retrying…`);
-          await sleep(250);
-          const retry = await openGmailRow(item.row, previousEmails);
-          if (!retry) continue;
+    for (let index = 0; index < maxMessages && consecutiveMisses < 4; index += 1) {
+      rows = listBounceRows(SheetApi);
+      if (!rows.length) {
+        consecutiveMisses += 1;
+        const scroller = bounceListScroller();
+        if (scroller) {
+          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
+          await sleep(350);
+        } else {
+          await sleep(300);
         }
-
-        const text = gmailOpenMessageBody() || body || '';
-        const emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(text));
-        previousEmails = emails.join('|');
-
-        for (const email of emails) found.add(email);
-        if (emails.length) progress = true;
-        onProgress(`Found ${found.size} address${found.size === 1 ? '' : 'es'} · opened ${scanned}`);
-        await sleep(150);
-      }
-
-      if (progress) {
-        idlePasses = 0;
         continue;
       }
 
-      idlePasses += 1;
-      const scroller =
-        document.querySelector('div[role="main"] .ae4 .PS, div[role="main"] .ae4, div.AO, div[gh="tl"]') ||
-        document.querySelector('div[role="main"]');
-      if (scroller) {
-        const before = scroller.scrollTop;
-        scroller.scrollTop = Math.min(scroller.scrollTop + 640, scroller.scrollHeight);
-        await sleep(320);
-        if (scroller.scrollTop !== before) {
-          idlePasses = 0;
+      let row;
+      if (index < rows.length) {
+        row = rows[index];
+      } else {
+        const scroller = bounceListScroller();
+        if (scroller) {
+          const before = scroller.scrollTop;
+          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
+          await sleep(350);
+          rows = listBounceRows(SheetApi);
+          if (!rows.length || scroller.scrollTop === before) {
+            consecutiveMisses += 1;
+            continue;
+          }
+          row = rows[Math.min(index, rows.length - 1)];
+        } else {
+          consecutiveMisses += 1;
           continue;
         }
       }
 
-      // Last resort: click the Nth visible bounce by index even if keys collided.
-      if (items.length && scanned < items.length) {
-        const item = items[scanned];
-        if (item) {
-          scanned += 1;
-          onProgress(`Force-opening bounce ${scanned}…`);
-          const body = await openGmailRow(item.row, previousEmails);
-          const emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body || ''));
-          previousEmails = emails.join('|');
-          emails.forEach((email) => found.add(email));
-          if (emails.length) {
-            idlePasses = 0;
-            continue;
-          }
-        }
+      scanned += 1;
+      onProgress(
+        `Opening ${scanned}${rows.length ? '/' + Math.min(Math.max(rows.length, scanned), maxMessages) : ''}…`
+      );
+      const body = await openGmailRow(row, previousBody);
+      if (!body || gmailNoMailSelected()) {
+        onProgress(`Could not open message ${scanned}, skipping…`);
+        consecutiveMisses += 1;
+        await sleep(200);
+        continue;
       }
 
-      if (idlePasses >= 3) break;
+      consecutiveMisses = 0;
+      previousBody = body;
+      openedOk += 1;
+      const emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body));
+      emails.forEach((email) => found.add(email));
+      onProgress(`Opened ${openedOk} · ${found.size} address${found.size === 1 ? '' : 'es'}`);
+      await sleep(160);
+
+      if (index >= rows.length - 1) {
+        const scroller = bounceListScroller();
+        if (scroller) {
+          const before = scroller.scrollTop;
+          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
+          await sleep(300);
+          if (scroller.scrollTop === before) break;
+        } else break;
+      }
     }
 
     const emails = [...found].sort();
     onProgress(
-      `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${scanned} message${
-        scanned === 1 ? '' : 's'
+      `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
+        openedOk === 1 ? '' : 's'
       }.`
     );
-    return { emails, scanned };
+    return { emails, scanned: openedOk, attempted: scanned };
   }
 
   global.CVListGmail = {
