@@ -1196,8 +1196,8 @@
       } else if (attempted > 0 || state.bouncesScanned > 0) {
         toast(
           'err',
-          'No failed addresses parsed',
-          'Opened bounce messages but could not find “failed permanently” recipients.'
+          'No recipients parsed',
+          'Opened DSN messages but found no failed/delayed recipient addresses in the bodies.'
         );
       } else {
         toast(

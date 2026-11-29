@@ -388,12 +388,13 @@
       found.add(email);
     };
 
-    // Failure: "Delivery to the following recipient failed permanently:" then the address.
+    // Failure: "…failed permanently:" then the address.
     // Delay: "temporary problem delivering your message to user@domain"
     const primary = [
       /Delivery to the following recipient failed permanently:\s*<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
+      /delivering your message to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
       /(?:temporary problem|problem) delivering your message to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi,
-      /Delivery incomplete[\s\S]{0,120}?delivering your message to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi
+      /Delivery incomplete[\s\S]{0,160}?to\s+<?([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>?/gi
     ];
     let match;
     for (const re of primary) {

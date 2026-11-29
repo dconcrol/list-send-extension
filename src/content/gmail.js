@@ -1968,13 +1968,6 @@
       if (gmailNoMailSelected()) return false;
       const body = gmailOpenMessageBody();
       if (body.length < 20) return false;
-      if (
-        !/failed permanently|delivery to the following recipient|delivering your message to|delivery incomplete|temporary problem|final-recipient|undeliverable/i.test(
-          body
-        )
-      ) {
-        return false;
-      }
       if (previousBody && body === previousBody) return false;
       return true;
     }, {
@@ -1988,13 +1981,7 @@
       await waitFor(() => {
         if (gmailNoMailSelected()) return false;
         const body = gmailOpenMessageBody();
-        return (
-          body.length > 20 &&
-          /failed permanently|delivery to the following recipient|delivering your message to|delivery incomplete|temporary problem/i.test(
-            body
-          ) &&
-          (!previousBody || body !== previousBody)
-        );
+        return body.length > 20 && (!previousBody || body !== previousBody);
       }, {
         timeoutMs: 4500,
         intervalMs: 150,
@@ -2004,6 +1991,31 @@
 
     await sleep(180);
     return gmailOpenMessageBody();
+  }
+
+  function gmailRowStableId(row) {
+    if (!row) return '';
+    const attr =
+      row.getAttribute('data-legacy-message-id') ||
+      row.getAttribute('data-legacy-thread-id') ||
+      row.getAttribute('data-thread-id') ||
+      row.querySelector('[data-legacy-message-id]')?.getAttribute('data-legacy-message-id') ||
+      row.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') ||
+      row.querySelector('[data-thread-id]')?.getAttribute('data-thread-id') ||
+      '';
+    if (attr) return `id:${attr}`;
+    if (row.id) return `dom:${row.id}`;
+    const date =
+      row.querySelector('.xW span[title], .xW span[aria-label], td.xW span')?.getAttribute('title') ||
+      row.querySelector('.xW span[title], .xW span[aria-label], td.xW span')?.getAttribute('aria-label') ||
+      '';
+    // Do not include read/unread in the key — opening flips unread→read and would requeue the same row.
+    const text = (row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return `row:${date}|${text}`;
+  }
+
+  function isGmailUnreadRow(row) {
+    return Boolean(row && (row.classList.contains('zE') || row.querySelector('.yW .zF, span.zF')));
   }
 
   async function scanBounces(onProgress = () => {}) {
@@ -2017,83 +2029,75 @@
     await sleep(800);
 
     const found = new Set();
-    let scanned = 0;
+    const seenRowIds = new Set();
+    const seenBodies = new Set();
     let openedOk = 0;
+    let attempted = 0;
     const maxMessages = 50;
     let previousBody = '';
-    let consecutiveMisses = 0;
+    let idlePasses = 0;
 
-    let rows = listBounceRows(SheetApi);
-    onProgress(
-      rows.length
-        ? `Found ${rows.length} bounce message${rows.length === 1 ? '' : 's'} · opening each…`
-        : 'No Delivery Status Notification rows visible yet…'
-    );
+    onProgress('Opening unread and read bounce messages…');
 
-    for (let index = 0; index < maxMessages && consecutiveMisses < 4; index += 1) {
-      rows = listBounceRows(SheetApi);
-      if (!rows.length) {
-        consecutiveMisses += 1;
-        const scroller = bounceListScroller();
-        if (scroller) {
-          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
-          await sleep(350);
-        } else {
-          await sleep(300);
-        }
-        continue;
-      }
+    while (openedOk < maxMessages && attempted < maxMessages + 15 && idlePasses < 5) {
+      const rows = listBounceRows(SheetApi);
+      const unread = rows.filter((row) => isGmailUnreadRow(row));
+      const read = rows.filter((row) => !isGmailUnreadRow(row));
+      // Unread first, then read — both are required.
+      const ordered = [...unread, ...read];
+      const next = ordered.find((row) => {
+        const id = gmailRowStableId(row);
+        return id && !seenRowIds.has(id);
+      });
 
-      let row;
-      if (index < rows.length) {
-        row = rows[index];
-      } else {
+      onProgress(
+        `Unread ${unread.length} · read ${read.length} · opened ${openedOk} · ${found.size} addresses`
+      );
+
+      if (!next) {
+        idlePasses += 1;
         const scroller = bounceListScroller();
         if (scroller) {
           const before = scroller.scrollTop;
-          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
-          await sleep(350);
-          rows = listBounceRows(SheetApi);
-          if (!rows.length || scroller.scrollTop === before) {
-            consecutiveMisses += 1;
-            continue;
-          }
-          row = rows[Math.min(index, rows.length - 1)];
+          scroller.scrollTop = Math.min(scroller.scrollTop + 720, scroller.scrollHeight);
+          await sleep(320);
+          if (scroller.scrollTop !== before) idlePasses = 0;
         } else {
-          consecutiveMisses += 1;
-          continue;
+          await sleep(250);
         }
-      }
-
-      scanned += 1;
-      onProgress(
-        `Opening ${scanned}${rows.length ? '/' + Math.min(Math.max(rows.length, scanned), maxMessages) : ''}…`
-      );
-      const body = await openGmailRow(row, previousBody);
-      if (!body || gmailNoMailSelected()) {
-        onProgress(`Could not open message ${scanned}, skipping…`);
-        consecutiveMisses += 1;
-        await sleep(200);
         continue;
       }
 
-      consecutiveMisses = 0;
+      const rowId = gmailRowStableId(next);
+      seenRowIds.add(rowId);
+      attempted += 1;
+      const kind = isGmailUnreadRow(next) ? 'unread' : 'read';
+      onProgress(`Opening ${kind} ${attempted}…`);
+
+      const body = await openGmailRow(next, previousBody);
+      if (!body || gmailNoMailSelected()) {
+        onProgress(`Could not open ${kind} message ${attempted}, continuing…`);
+        await sleep(180);
+        continue;
+      }
+
+      // Mark this body so identical Delay/Failure shells are not treated as progress forever.
+      const bodyKey = body.replace(/\s+/g, ' ').trim().slice(0, 240);
+      if (seenBodies.has(bodyKey)) {
+        idlePasses += 1;
+        continue;
+      }
+      seenBodies.add(bodyKey);
       previousBody = body;
       openedOk += 1;
+      idlePasses = 0;
+
       const emails = excludeOwnMailbox(SheetApi.extractBounceRecipients(body));
       emails.forEach((email) => found.add(email));
-      onProgress(`Opened ${openedOk} · ${found.size} address${found.size === 1 ? '' : 'es'}`);
+      onProgress(
+        `Opened ${openedOk} (${kind}) · ${found.size} address${found.size === 1 ? '' : 'es'}`
+      );
       await sleep(160);
-
-      if (index >= rows.length - 1) {
-        const scroller = bounceListScroller();
-        if (scroller) {
-          const before = scroller.scrollTop;
-          scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
-          await sleep(300);
-          if (scroller.scrollTop === before) break;
-        } else break;
-      }
     }
 
     const emails = [...found].sort();
@@ -2102,7 +2106,7 @@
         openedOk === 1 ? '' : 's'
       }.`
     );
-    return { emails, scanned: openedOk, attempted: scanned };
+    return { emails, scanned: openedOk, attempted };
   }
 
   global.CVListGmail = {
