@@ -1867,8 +1867,8 @@
     return [...new Set(rows)];
   }
 
-  function gmailRowStableId(row) {
-    if (!row) return '';
+  function gmailRowStableId(row, index = 0) {
+    if (!row) return `idx:${index}`;
     const attr =
       row.getAttribute('data-legacy-message-id') ||
       row.getAttribute('data-legacy-thread-id') ||
@@ -1878,23 +1878,16 @@
       row.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') ||
       row.querySelector('[data-thread-id]')?.getAttribute('data-thread-id') ||
       '';
-    if (attr) return `id:${attr}`;
-    const href =
-      row.querySelector('a[href*="#"]')?.getAttribute('href') ||
-      row.querySelector('span[data-thread-id], span[data-legacy-thread-id]')?.getAttribute('data-thread-id') ||
-      '';
-    if (href) return `href:${href}`;
-    if (row.id) return `dom:${row.id}`;
-    const date =
-      row.querySelector('.xW span[title], .xW span[aria-label], td.xW span')?.getAttribute('title') ||
-      row.querySelector('.xW span[title], .xW span[aria-label], td.xW span')?.getAttribute('aria-label') ||
-      row.querySelector('.xW, .xY .xW')?.textContent ||
-      '';
-    const text = (row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 240);
-    return `row:${date}|${text}`;
+    // Always suffix index: bounce rows often share identical subject/snippet text.
+    const base = attr
+      ? `id:${attr}`
+      : row.id
+        ? `dom:${row.id}`
+        : `pos:${index}:${Math.round(row.getBoundingClientRect().top)}`;
+    return `${base}#${index}`;
   }
 
-  function gmailRowMeta(row) {
+  function gmailRowMeta(row, index = 0) {
     const text = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
     const from =
       row.querySelector('.yW span[email], .yW span[name], .bA4 span, .yP, .zF')?.getAttribute?.('email') ||
@@ -1902,7 +1895,7 @@
       '';
     const subject = row.querySelector('.bog, .y6 span, .bqe')?.textContent || '';
     const snippet = row.querySelector('.y2, .xT .y2')?.textContent || '';
-    const key = gmailRowStableId(row);
+    const key = gmailRowStableId(row, index);
     return { from, subject, snippet, text, key };
   }
 
@@ -1914,62 +1907,40 @@
     return bodies.map((el) => el.innerText || el.textContent || '').join('\n').trim();
   }
 
-  async function openGmailRow(row) {
-    row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(60);
+  function bounceFingerprint(SheetApi, text) {
+    const emails = SheetApi.extractBounceRecipients(text || '').join('|');
+    if (emails) return `e:${emails}`;
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    return `b:${raw.slice(0, 80)}|${raw.slice(-80)}|${raw.length}`;
+  }
+
+  function listBounceRows(SheetApi) {
+    return gmailMessageRows()
+      .map((row, index) => ({ row, index, meta: gmailRowMeta(row, index) }))
+      .filter(
+        ({ meta }) =>
+          SheetApi.isBounceMessageMeta(meta) || SheetApi.isBounceMessageMeta({ subject: meta.text })
+      );
+  }
+
+  async function openGmailRow(row, SheetApi, previousFp = '') {
+    row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    await sleep(40);
     const clickable =
       row.querySelector('.xY, .yX, .bog, .y6, td.a4W, td.yX') ||
       row;
     clickable.click();
-    await waitFor(() => gmailOpenMessageBody().length > 20, {
-      timeoutMs: 4000,
-      intervalMs: 100,
-      label: 'opened bounce message'
-    }).catch(() => null);
-  }
-
-  async function backToGmailList() {
-    const back =
-      document.querySelector('div[aria-label="Back to Inbox"], div[aria-label*="Back to" i], div[data-tooltip*="Back to" i]') ||
-      [...document.querySelectorAll('div[role="button"], button')].find((el) =>
-        /^back to /i.test((el.getAttribute('aria-label') || '').trim())
-      ) ||
-      null;
-    if (back && visible(back)) {
-      back.click();
-    } else {
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-    }
-    await waitFor(() => gmailMessageRows().length > 0, {
-      timeoutMs: 4000,
-      intervalMs: 100,
-      label: 'bounce search results'
-    }).catch(() => null);
-  }
-
-  async function goToOlderGmailMessage() {
-    const before = gmailOpenMessageBody().slice(0, 120);
-    const older =
-      document.querySelector('div[aria-label="Older"], div[data-tooltip="Older"]') ||
-      [...document.querySelectorAll('div[role="button"], button')].find((el) =>
-        /^(Older)$/i.test((el.getAttribute('aria-label') || el.getAttribute('data-tooltip') || '').trim())
-      ) ||
-      null;
-    if (!older || !visible(older) || older.getAttribute('aria-disabled') === 'true') return false;
-    older.click();
     await waitFor(() => {
       const body = gmailOpenMessageBody();
-      return body.length > 20 && body.slice(0, 120) !== before;
-    }, { timeoutMs: 3500, intervalMs: 100, label: 'next bounce message' }).catch(() => null);
-    return gmailOpenMessageBody().length > 20;
-  }
-
-  function harvestEmailsFromMeta(SheetApi, meta, found) {
-    const before = found.size;
-    SheetApi.extractBounceRecipients(`${meta.from}\n${meta.subject}\n${meta.snippet}\n${meta.text}`).forEach((email) =>
-      found.add(email)
-    );
-    return found.size > before;
+      if (body.length < 20) return false;
+      if (!previousFp) return true;
+      return bounceFingerprint(SheetApi, body) !== previousFp;
+    }, {
+      timeoutMs: 3500,
+      intervalMs: 80,
+      label: 'opened bounce message'
+    }).catch(() => null);
+    return gmailOpenMessageBody();
   }
 
   async function scanBounces(onProgress = () => {}) {
@@ -1982,72 +1953,82 @@
       'from:(mailer-daemon OR "mail delivery subsystem" OR postmaster) OR subject:(undeliverable OR "delivery status" OR "returned mail" OR "delivery failure")',
       onProgress
     );
+    await sleep(400);
 
     const found = new Set();
     let scanned = 0;
     const maxMessages = 50;
-    const seenKeys = new Set();
-    const needsOpen = [];
+    const processedFp = new Set();
+    const clickedTops = new Set();
+    let previousFp = bounceFingerprint(SheetApi, gmailOpenMessageBody());
+    let idlePasses = 0;
 
-    onProgress('Scanning bounce list…');
-    for (let pass = 0; pass < 6 && seenKeys.size < maxMessages; pass += 1) {
-      const rows = gmailMessageRows();
-      let added = 0;
-      for (const row of rows) {
-        if (seenKeys.size >= maxMessages) break;
-        const meta = gmailRowMeta(row);
-        if (!meta.key || seenKeys.has(meta.key)) continue;
-        if (!(SheetApi.isBounceMessageMeta(meta) || SheetApi.isBounceMessageMeta({ subject: meta.text }))) {
+    onProgress('Reading bounce messages…');
+
+    for (let pass = 0; pass < 40 && scanned < maxMessages; pass += 1) {
+      const items = listBounceRows(SheetApi);
+      let progress = false;
+
+      for (const item of items) {
+        if (scanned >= maxMessages) break;
+        const top = Math.round(item.row.getBoundingClientRect().top);
+        const clickKey = `${top}:${item.index}`;
+        if (clickedTops.has(clickKey)) continue;
+
+        clickedTops.add(clickKey);
+        const body = await openGmailRow(item.row, SheetApi, previousFp);
+        const text = body || item.meta.text || '';
+        const fp = bounceFingerprint(SheetApi, text);
+        previousFp = fp;
+
+        if (processedFp.has(fp)) continue;
+        processedFp.add(fp);
+        scanned += 1;
+        progress = true;
+
+        SheetApi.extractBounceRecipients(`${item.meta.from}\n${item.meta.subject}\n${text}`).forEach((email) =>
+          found.add(email)
+        );
+        onProgress(`Found ${found.size} address${found.size === 1 ? '' : 'es'} · ${scanned} messages`);
+        await sleep(50);
+      }
+
+      if (progress) {
+        idlePasses = 0;
+        continue;
+      }
+
+      idlePasses += 1;
+      const scroller =
+        document.querySelector('div[role="main"] .ae4, div.AO, div[gh="tl"]') ||
+        document.querySelector('div[role="main"]');
+      if (scroller) {
+        const before = scroller.scrollTop;
+        scroller.scrollTop = Math.min(scroller.scrollTop + 720, scroller.scrollHeight);
+        clickedTops.clear();
+        await sleep(220);
+        if (scroller.scrollTop !== before) {
+          idlePasses = 0;
           continue;
         }
-        seenKeys.add(meta.key);
-        scanned += 1;
-        added += 1;
-        if (harvestEmailsFromMeta(SheetApi, meta, found)) {
-          onProgress(`List hit ${found.size} · ${scanned} messages`);
-        } else {
-          needsOpen.push(meta.key);
-        }
       }
-      if (!added) {
-        const scroller =
-          document.querySelector('div[role="main"] .ae4, div.AO, div[gh="tl"]') ||
-          document.querySelector('div[role="main"]');
-        if (!scroller) break;
-        const before = scroller.scrollTop;
-        scroller.scrollTop = Math.min(scroller.scrollTop + 900, scroller.scrollHeight);
-        await sleep(280);
-        if (scroller.scrollTop === before) break;
-      } else {
-        await sleep(120);
-      }
+      if (idlePasses >= 2) break;
     }
 
-    // Only open messages whose failed address was not already in the list snippet.
-    if (needsOpen.length) {
-      onProgress(`Opening ${Math.min(needsOpen.length, maxMessages)} bounce message${needsOpen.length === 1 ? '' : 's'}…`);
-      const openKeys = new Set(needsOpen.slice(0, maxMessages));
-      const firstRow = gmailMessageRows().find((row) => openKeys.has(gmailRowMeta(row).key));
-      if (firstRow) {
-        await openGmailRow(firstRow);
-        let opened = 0;
-        while (opened < openKeys.size && opened < maxMessages) {
-          opened += 1;
-          const body = gmailOpenMessageBody();
-          if (body) {
-            SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
-            onProgress(`Read ${opened}/${openKeys.size} · ${found.size} addresses`);
-          }
-          if (opened >= openKeys.size) break;
-          const moved = await goToOlderGmailMessage();
-          if (!moved) break;
-        }
-        await backToGmailList();
+    if (!found.size) {
+      const openBody = gmailOpenMessageBody();
+      if (openBody) {
+        SheetApi.extractBounceRecipients(openBody).forEach((email) => found.add(email));
+        if (found.size) scanned = Math.max(scanned, 1);
       }
     }
 
     const emails = [...found].sort();
-    onProgress(`Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${scanned} message${scanned === 1 ? '' : 's'}.`);
+    onProgress(
+      `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${scanned} message${
+        scanned === 1 ? '' : 's'
+      }.`
+    );
     return { emails, scanned };
   }
 
