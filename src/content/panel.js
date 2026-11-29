@@ -11,6 +11,7 @@
   const ALIAS_KEY = 'cvlist.selectedAlias';
   const ALIASES_KEY = 'cvlist.selectedAliases';
   const INTERVAL_KEY = 'cvlist.sendIntervalMin';
+  const BOUNCES_KEY = 'cvlist.bounces';
   const PAGE_SIZES = [25, 50, 100];
   const DEFAULT_PAGE_SIZE = 25;
   const DEFAULT_INTERVAL_MIN = 0;
@@ -54,7 +55,12 @@
     sendProgress: null,
     busyMode: null,
     error: '',
-    status: ''
+    status: '',
+    bounces: [],
+    bouncesScanned: 0,
+    bouncesLoading: false,
+    bouncesError: '',
+    bouncesStatus: ''
   };
 
   let identityTimer = null;
@@ -125,6 +131,7 @@
         <button type="button" class="tab tab-mail" data-page="mail" id="mailTabBtn" hidden title="Private Email From aliases">Mail</button>
         <button type="button" class="tab" data-page="main">Main</button>
         <button type="button" class="tab" data-page="templates">Templates</button>
+        <button type="button" class="tab" data-page="bounces">Bounces</button>
       </div>
       <div class="body" id="body"></div>
       <div class="toasts" id="toasts"></div>
@@ -1056,6 +1063,152 @@
     }
   }
 
+  async function persistBounces() {
+    await chrome.storage.local.set({
+      [BOUNCES_KEY]: {
+        emails: state.bounces,
+        scanned: state.bouncesScanned,
+        updatedAt: Date.now()
+      }
+    });
+  }
+
+  function bounceStamp() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}${m}${day}`;
+  }
+
+  function renderBounces() {
+    const emails = state.bounces || [];
+    const loading = state.bouncesLoading;
+    body.innerHTML = `
+      <div class="page bounces-page">
+        <div class="meta-bar">
+          ${statsHtml()}
+          ${gmailChipHtml()}
+        </div>
+        <div class="scroll">
+          <p class="hint">Scan delivery-failure messages in this inbox for failed recipient addresses, then export them.</p>
+          <div class="toolbar">
+            <button type="button" class="primary" id="scanBouncesBtn" ${loading ? 'disabled' : ''}>${
+              loading ? 'Scanning…' : 'Scan bounces'
+            }</button>
+            <button type="button" class="secondary" id="saveBouncesBtn" ${
+              !emails.length || loading ? 'disabled' : ''
+            }>Save .xlsx</button>
+            <button type="button" class="ghost" id="clearBouncesBtn" ${
+              !emails.length || loading ? 'disabled' : ''
+            }>Clear</button>
+          </div>
+          ${
+            state.bouncesStatus
+              ? `<p class="status-line">${esc(state.bouncesStatus)}</p>`
+              : emails.length
+                ? `<p class="status-line">${emails.length} bounced address${
+                    emails.length === 1 ? '' : 'es'
+                  }${state.bouncesScanned ? ` from ${state.bouncesScanned} message${state.bouncesScanned === 1 ? '' : 's'}` : ''}.</p>`
+                : ''
+          }
+          ${state.bouncesError ? `<p class="error">${esc(state.bouncesError)}</p>` : ''}
+          ${
+            emails.length
+              ? `<div class="table-wrap bounce-table-wrap">
+                  <table class="mail-table bounce-table">
+                    <thead><tr><th class="col-no">#</th><th>Email</th><th class="col-status">Status</th></tr></thead>
+                    <tbody>
+                      ${emails
+                        .map(
+                          (email, i) => `
+                        <tr>
+                          <td class="col-no">${i + 1}</td>
+                          <td class="col-email">${esc(email)}</td>
+                          <td class="col-status"><span class="status-pill bounced">bounced</span></td>
+                        </tr>`
+                        )
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>`
+              : `<div class="empty"><p>${
+                  loading ? 'Scanning bounce messages…' : 'No bounce results yet. Run Scan bounces.'
+                }</p></div>`
+          }
+        </div>
+      </div>`;
+
+    root.getElementById('scanBouncesBtn')?.addEventListener('click', () => void scanBounces());
+    root.getElementById('saveBouncesBtn')?.addEventListener('click', () => saveBouncesXlsx());
+    root.getElementById('clearBouncesBtn')?.addEventListener('click', () => void clearBounces());
+  }
+
+  async function scanBounces() {
+    if (state.bouncesLoading || state.busy) return;
+    const mail = Mail();
+    if (!mail || typeof mail.scanBounces !== 'function') {
+      toast('err', 'Scan unavailable', `${mailPlatform()} bounce scan is not loaded.`);
+      return;
+    }
+    state.bouncesLoading = true;
+    state.bouncesError = '';
+    state.bouncesStatus = 'Starting scan…';
+    render();
+    try {
+      await mail.waitUntilGmailReady((msg) => {
+        state.bouncesStatus = msg;
+        const line = root.getElementById('body')?.querySelector('.status-line');
+        if (line) line.textContent = msg;
+      });
+      const result = await mail.scanBounces((msg) => {
+        state.bouncesStatus = msg;
+        const line = root.getElementById('body')?.querySelector('.status-line');
+        if (line) line.textContent = msg;
+      });
+      state.bounces = Array.isArray(result?.emails) ? result.emails : [];
+      state.bouncesScanned = Number(result?.scanned) || 0;
+      state.bouncesStatus = `Found ${state.bounces.length} bounced address${
+        state.bounces.length === 1 ? '' : 'es'
+      } in ${state.bouncesScanned} message${state.bouncesScanned === 1 ? '' : 's'}.`;
+      await persistBounces();
+      toast(
+        'ok',
+        'Scan complete',
+        state.bounces.length
+          ? `${state.bounces.length} unique address${state.bounces.length === 1 ? '' : 'es'}`
+          : 'No bounced recipients found'
+      );
+    } catch (err) {
+      state.bouncesError = err.message || 'Scan failed.';
+      toast('err', 'Scan failed', state.bouncesError);
+    } finally {
+      state.bouncesLoading = false;
+      render();
+    }
+  }
+
+  function saveBouncesXlsx() {
+    if (!state.bounces.length) return;
+    try {
+      const rows = state.bounces.map((email) => ({ email, status: 'bounced' }));
+      const blob = Sheet().buildEmailStatusXlsx(rows);
+      Sheet().downloadBlob(`bounces-${bounceStamp()}.xlsx`, blob);
+      toast('ok', 'Saved', `bounces-${bounceStamp()}.xlsx`);
+    } catch (err) {
+      toast('err', 'Save failed', err.message || 'Could not build spreadsheet.');
+    }
+  }
+
+  async function clearBounces() {
+    state.bounces = [];
+    state.bouncesScanned = 0;
+    state.bouncesError = '';
+    state.bouncesStatus = '';
+    await persistBounces();
+    render();
+  }
+
   function sendButtonLabel() {
     const count = selectedSendable().length;
     if (state.busy && state.stopRequested) return 'Stopping…';
@@ -1230,6 +1383,7 @@
     if (state.page === 'mail' && !supportsAliases()) state.page = 'main';
     paintTabs();
     if (state.page === 'templates') renderTemplates();
+    else if (state.page === 'bounces') renderBounces();
     else if (state.page === 'mail') renderMailPage();
     else {
       state.page = 'main';
@@ -1395,10 +1549,12 @@
       PAGE_KEY,
       ALIAS_KEY,
       ALIASES_KEY,
-      INTERVAL_KEY
+      INTERVAL_KEY,
+      BOUNCES_KEY
     ]);
     const savedPage = stored[PAGE_KEY];
     if (savedPage === 'templates') state.page = 'templates';
+    else if (savedPage === 'bounces') state.page = 'bounces';
     else if (savedPage === 'mail' && supportsAliases()) state.page = 'mail';
     else state.page = 'main';
     const savedAliases = Array.isArray(stored[ALIASES_KEY])
@@ -1410,6 +1566,11 @@
       savedAliases.map((email) => String(email || '').toLowerCase()).filter(Boolean)
     );
     state.sendIntervalMin = normalizeIntervalMin(stored[INTERVAL_KEY]);
+    const savedBounces = stored[BOUNCES_KEY];
+    if (savedBounces && Array.isArray(savedBounces.emails)) {
+      state.bounces = savedBounces.emails.filter(Boolean);
+      state.bouncesScanned = Number(savedBounces.scanned) || 0;
+    }
     setCollapsed(Boolean(stored[COLLAPSED_KEY]));
     refreshGmailIdentity();
     startTimers();

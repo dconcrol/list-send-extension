@@ -368,10 +368,272 @@
     return collectFromRows(rows);
   }
 
+  const BOUNCE_SYSTEM_RE =
+    /mailer-daemon|postmaster|mail-daemon|noreply|no-reply|donotreply|do-not-reply/i;
+
+  function isBounceSystemAddress(email) {
+    const value = String(email || '').toLowerCase();
+    if (!value) return true;
+    if (BOUNCE_SYSTEM_RE.test(value)) return true;
+    if (/@(mailer-daemon|google\.com|googlemail\.com)$/i.test(value)) return true;
+    return false;
+  }
+
+  function extractBounceRecipients(text) {
+    const raw = String(text || '');
+    const found = new Set();
+    const add = (value) => {
+      const email = normalizeEmail(value);
+      if (!email || isBounceSystemAddress(email)) return;
+      found.add(email);
+    };
+
+    const patterns = [
+      /Final-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
+      /Original-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
+      /(?:X-Failed-Recipients|Failed[- ]Recipient):\s*([^\s<>]+@[^\s<>]+)/gi,
+      /(?:To|Recipient):\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /(?:was not delivered to|could not be delivered to|failed permanently for|delivery to)\s*:?\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /(?:The following address(?:es)? failed|The following recipients? failed)[:\s]+<?([^\s<>]+@[^\s<>]+)>?/gi
+    ];
+    for (const re of patterns) {
+      let match;
+      while ((match = re.exec(raw))) add(match[1]);
+    }
+
+    // Fallback: emails near bounce language.
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const nearby = `${lines[i - 1] || ''} ${line} ${lines[i + 1] || ''}`;
+      if (
+        !/(undeliverable|not delivered|delivery status|permanent failure|mailbox unavailable|user unknown|does not exist|rejected|failed recipient|final-recipient)/i.test(
+          nearby
+        )
+      ) {
+        continue;
+      }
+      const emails = line.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+      emails.forEach(add);
+    }
+
+    return [...found].sort();
+  }
+
+  function isBounceMessageMeta({ from = '', subject = '', snippet = '' } = {}) {
+    const blob = `${from} ${subject} ${snippet}`.toLowerCase();
+    return (
+      /mail delivery subsystem|mailer-daemon|postmaster|delivery status notification|undeliverable|returned mail|failure notice|delivery failure|delivery has failed|mail delivery failed/.test(
+        blob
+      ) || /mailer-daemon@|postmaster@/.test(blob)
+    );
+  }
+
+  function crc32(bytes) {
+    let c = ~0;
+    for (let i = 0; i < bytes.length; i += 1) {
+      c ^= bytes[i];
+      for (let k = 0; k < 8; k += 1) c = c & 1 ? (0xedb88320 ^ (c >>> 1)) : c >>> 1;
+    }
+    return ~c >>> 0;
+  }
+
+  function encodeUtf8(text) {
+    return new TextEncoder().encode(String(text || ''));
+  }
+
+  function concatBytes(parts) {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  function u16le(n) {
+    const buf = new Uint8Array(2);
+    new DataView(buf.buffer).setUint16(0, n, true);
+    return buf;
+  }
+
+  function u32le(n) {
+    const buf = new Uint8Array(4);
+    new DataView(buf.buffer).setUint32(0, n >>> 0, true);
+    return buf;
+  }
+
+  function xmlEscape(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function colLetter(index) {
+    let n = index + 1;
+    let out = '';
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      out = String.fromCharCode(65 + rem) + out;
+      n = Math.floor((n - 1) / 26);
+    }
+    return out;
+  }
+
+  function buildStoreZip(files) {
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+    const entries = Object.keys(files).map((name) => ({
+      name,
+      data: files[name] instanceof Uint8Array ? files[name] : encodeUtf8(files[name])
+    }));
+
+    for (const entry of entries) {
+      const nameBytes = encodeUtf8(entry.name);
+      const crc = crc32(entry.data);
+      const local = concatBytes([
+        u32le(0x04034b50),
+        u16le(20),
+        u16le(0),
+        u16le(0),
+        u16le(0),
+        u16le(0),
+        u32le(crc),
+        u32le(entry.data.length),
+        u32le(entry.data.length),
+        u16le(nameBytes.length),
+        u16le(0),
+        nameBytes,
+        entry.data
+      ]);
+      localParts.push(local);
+      centralParts.push(
+        concatBytes([
+          u32le(0x02014b50),
+          u16le(20),
+          u16le(20),
+          u16le(0),
+          u16le(0),
+          u16le(0),
+          u16le(0),
+          u32le(crc),
+          u32le(entry.data.length),
+          u32le(entry.data.length),
+          u16le(nameBytes.length),
+          u16le(0),
+          u16le(0),
+          u16le(0),
+          u16le(0),
+          u32le(0),
+          u32le(offset),
+          nameBytes
+        ])
+      );
+      offset += local.length;
+    }
+
+    const central = concatBytes(centralParts);
+    const end = concatBytes([
+      u32le(0x06054b50),
+      u16le(0),
+      u16le(0),
+      u16le(entries.length),
+      u16le(entries.length),
+      u32le(central.length),
+      u32le(offset),
+      u16le(0)
+    ]);
+    return concatBytes([...localParts, central, end]);
+  }
+
+  function buildEmailStatusXlsx(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    const sheetRows = [['email', 'status']];
+    for (const row of list) {
+      const email = normalizeEmail(row.email || row[0] || '');
+      if (!email) continue;
+      const status = String(row.status || row[1] || 'bounced').trim() || 'bounced';
+      sheetRows.push([email, status]);
+    }
+
+    let sheetXml =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>';
+    sheetRows.forEach((cells, rowIndex) => {
+      sheetXml += `<row r="${rowIndex + 1}">`;
+      cells.forEach((cell, colIndex) => {
+        const ref = `${colLetter(colIndex)}${rowIndex + 1}`;
+        sheetXml += `<c r="${ref}" t="inlineStr"><is><t>${xmlEscape(cell)}</t></is></c>`;
+      });
+      sheetXml += '</row>';
+    });
+    sheetXml += '</sheetData></worksheet>';
+
+    const contentTypes =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+      '</Types>';
+
+    const rels =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+      '</Relationships>';
+
+    const workbook =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+      '<sheets><sheet name="bounces" sheetId="1" r:id="rId1"/></sheets></workbook>';
+
+    const workbookRels =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+      '</Relationships>';
+
+    const bytes = buildStoreZip({
+      '[Content_Types].xml': contentTypes,
+      '_rels/.rels': rels,
+      'xl/workbook.xml': workbook,
+      'xl/_rels/workbook.xml.rels': workbookRels,
+      'xl/worksheets/sheet1.xml': sheetXml
+    });
+    return new Blob([bytes], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    });
+  }
+
+  function downloadBlob(filename, blob) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.documentElement.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
   global.CVListSheet = {
     isStrictEmail,
     normalizeEmail,
     normalizeVerifyStatus,
-    parseEmailListFile
+    parseEmailListFile,
+    extractBounceRecipients,
+    isBounceMessageMeta,
+    isBounceSystemAddress,
+    buildEmailStatusXlsx,
+    downloadBlob
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

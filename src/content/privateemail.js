@@ -1183,6 +1183,158 @@
     throw new Error('Private Email has no Schedule send. Use Direct send.');
   }
 
+  function Sheet() {
+    return global.CVListSheet;
+  }
+
+  function findPrivateSearchInput() {
+    return (
+      document.querySelector('input[placeholder*="Search" i], input[aria-label*="Search" i], input[type="search"]') ||
+      document.querySelector('[data-zid*="search" i] input') ||
+      [...document.querySelectorAll('input')].find(
+        (el) => visible(el) && /search/i.test(el.getAttribute('placeholder') || el.getAttribute('aria-label') || '')
+      ) ||
+      null
+    );
+  }
+
+  async function runPrivateSearch(query, onProgress = () => {}) {
+    const input = findPrivateSearchInput();
+    if (!input) {
+      onProgress('No search box found. Scanning visible messages…');
+      return false;
+    }
+    onProgress('Searching for bounce messages…');
+    input.focus();
+    setInputValue(input, query);
+    await sleep(200);
+    pressKey(input, 'Enter');
+    await sleep(1000);
+    return true;
+  }
+
+  function privateMessageRows() {
+    const rows = [
+      ...queryAllDeep(document, '[data-zid*="message" i], .spm-message-list-item, .spm-mail-list-item, tr, [role="row"], [role="listitem"], .gb-list-item')
+    ].filter((el) => {
+      if (!visible(el)) return false;
+      if (el.closest('#cvlist-host')) return false;
+      const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      return text.length > 12 && text.length < 2000;
+    });
+    return [...new Set(rows)].slice(0, 200);
+  }
+
+  function privateRowMeta(row) {
+    const text = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
+    return { from: text.slice(0, 120), subject: text.slice(0, 180), snippet: text, text };
+  }
+
+  function privateOpenMessageBody() {
+    const body =
+      document.querySelector('.spm-email-viewer, .spm-conversation-viewer, [data-zid*="viewer" i], [data-zid*="messageBody" i]') ||
+      document.querySelector('[role="article"], .spm-message-body, .mail-message-body') ||
+      null;
+    if (!body || !visible(body)) return '';
+    return (body.innerText || body.textContent || '').trim();
+  }
+
+  async function openPrivateRow(row) {
+    row.scrollIntoView({ block: 'center', inline: 'nearest' });
+    await sleep(120);
+    clickElement(row);
+    await sleep(700);
+    await waitFor(() => privateOpenMessageBody().length > 20, {
+      timeoutMs: 8000,
+      label: 'opened bounce message'
+    }).catch(() => null);
+  }
+
+  async function scanBounces(onProgress = () => {}) {
+    const SheetApi = Sheet();
+    if (!SheetApi || typeof SheetApi.extractBounceRecipients !== 'function') {
+      throw new Error('Bounce parser is not loaded.');
+    }
+    await waitUntilReady(onProgress);
+    await runPrivateSearch(
+      'mailer-daemon OR undeliverable OR "delivery status" OR "mail delivery" OR postmaster',
+      onProgress
+    );
+
+    const found = new Set();
+    let scanned = 0;
+    const maxMessages = 50;
+    const seenKeys = new Set();
+
+    for (let pass = 0; pass < 6 && scanned < maxMessages; pass += 1) {
+      const rows = privateMessageRows().filter((row) => {
+        const meta = privateRowMeta(row);
+        const key = meta.text.slice(0, 180);
+        if (seenKeys.has(key)) return false;
+        return SheetApi.isBounceMessageMeta(meta);
+      });
+      if (!rows.length && pass === 0) {
+        // Fallback: open recent visible messages and parse any DSN bodies.
+        const recent = privateMessageRows().slice(0, 30);
+        for (const row of recent) {
+          if (scanned >= maxMessages) break;
+          const meta = privateRowMeta(row);
+          const key = meta.text.slice(0, 180);
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          scanned += 1;
+          onProgress(`Checking message ${scanned}…`);
+          try {
+            await openPrivateRow(row);
+            const body = privateOpenMessageBody() || meta.text;
+            if (!SheetApi.isBounceMessageMeta({ subject: body, snippet: body }) && !/final-recipient|undeliverable|delivery status/i.test(body)) {
+              continue;
+            }
+            SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
+          } catch {
+            /* continue */
+          }
+          await randDelay(200, 450);
+        }
+        break;
+      }
+
+      for (const row of rows) {
+        if (scanned >= maxMessages) break;
+        const meta = privateRowMeta(row);
+        const key = meta.text.slice(0, 180);
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        scanned += 1;
+        onProgress(`Reading bounce ${scanned}…`);
+        try {
+          await openPrivateRow(row);
+          const body = privateOpenMessageBody() || meta.text;
+          SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
+        } catch {
+          /* continue */
+        }
+        await randDelay(200, 450);
+      }
+
+      const scroller =
+        document.querySelector('.spm-message-list, .spm-mail-list, [data-zid*="messageList" i], [role="list"]') ||
+        null;
+      if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
+        scroller.scrollTop = Math.min(scroller.scrollTop + 600, scroller.scrollHeight);
+        await sleep(450);
+      } else break;
+    }
+
+    const emails = [...found].sort();
+    onProgress(
+      `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${scanned} message${
+        scanned === 1 ? '' : 's'
+      }.`
+    );
+    return { emails, scanned };
+  }
+
   const api = {
     platformName: 'Private Email',
     supportsSchedule: false,
@@ -1194,6 +1346,7 @@
     normalizeEmail,
     sendCard,
     scheduleCard,
+    scanBounces,
     isPageReady,
     isGmailPageReady: isPageReady,
     waitUntilReady,

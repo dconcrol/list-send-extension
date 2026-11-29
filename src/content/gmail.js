@@ -1811,6 +1811,175 @@
     return { ok: true, toEmail };
   }
 
+  function Sheet() {
+    return global.CVListSheet;
+  }
+
+  function findGmailSearchInput() {
+    return (
+      document.querySelector('input[aria-label*="Search" i][name="q"]') ||
+      document.querySelector('form[role="search"] input[name="q"]') ||
+      document.querySelector('input[name="q"]') ||
+      [...document.querySelectorAll('input[type="text"], input[aria-label*="Search" i]')].find(
+        (el) => visible(el) && /search/i.test(el.getAttribute('aria-label') || '')
+      ) ||
+      null
+    );
+  }
+
+  async function runGmailSearch(query, onProgress = () => {}) {
+    const input = findGmailSearchInput();
+    if (!input) throw new Error('Could not find Gmail search box.');
+    onProgress('Searching for bounce messages…');
+    input.focus();
+    const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    if (proto && proto.set) proto.set.call(input, query);
+    else input.value = query;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await sleep(200);
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
+    );
+    input.dispatchEvent(
+      new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
+    );
+    const form = input.closest('form');
+    if (form && typeof form.requestSubmit === 'function') {
+      try {
+        form.requestSubmit();
+      } catch {
+        /* ignore */
+      }
+    }
+    await sleep(1200);
+    await waitFor(
+      () => document.querySelectorAll('tr.zA, tr[role="row"]').length > 0 || document.querySelector('.a3s'),
+      { timeoutMs: 15000, label: 'Gmail search results' }
+    ).catch(() => null);
+  }
+
+  function gmailMessageRows() {
+    const rows = [
+      ...document.querySelectorAll('tr.zA'),
+      ...document.querySelectorAll('div[role="main"] tr[role="row"]')
+    ].filter((el) => visible(el));
+    return [...new Set(rows)];
+  }
+
+  function gmailRowMeta(row) {
+    const text = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
+    const from =
+      row.querySelector('.yW span[email], .yW span[name], .bA4 span, .yP, .zF')?.getAttribute?.('email') ||
+      row.querySelector('.yW, .bA4, .yP, .zF')?.textContent ||
+      '';
+    const subject = row.querySelector('.bog, .y6 span, .bqe')?.textContent || '';
+    const snippet = row.querySelector('.y2, .xT .y2')?.textContent || '';
+    return { from, subject, snippet, text };
+  }
+
+  function gmailOpenMessageBody() {
+    const body =
+      document.querySelector('div.a3s.aiL') ||
+      document.querySelector('div.a3s') ||
+      document.querySelector('[data-message-id] .a3s') ||
+      document.querySelector('div[role="listitem"] .a3s') ||
+      null;
+    return body ? (body.innerText || body.textContent || '') : '';
+  }
+
+  async function openGmailRow(row) {
+    row.scrollIntoView({ block: 'center', inline: 'nearest' });
+    await sleep(120);
+    const clickable =
+      row.querySelector('.xY, .yX, .bog, .y6, td') ||
+      row;
+    clickable.click();
+    await sleep(700);
+    await waitFor(() => gmailOpenMessageBody().length > 20 || document.querySelector('.a3s'), {
+      timeoutMs: 8000,
+      label: 'opened bounce message'
+    }).catch(() => null);
+  }
+
+  async function backToGmailList() {
+    const back =
+      document.querySelector('div[aria-label="Back to Inbox"], div[aria-label*="Back to" i], div[data-tooltip*="Back to" i]') ||
+      [...document.querySelectorAll('div[role="button"], button')].find((el) =>
+        /^back to /i.test((el.getAttribute('aria-label') || '').trim())
+      ) ||
+      null;
+    if (back && visible(back)) {
+      back.click();
+      await sleep(600);
+      return;
+    }
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    await sleep(400);
+  }
+
+  async function scanBounces(onProgress = () => {}) {
+    const SheetApi = Sheet();
+    if (!SheetApi || typeof SheetApi.extractBounceRecipients !== 'function') {
+      throw new Error('Bounce parser is not loaded.');
+    }
+    await waitUntilGmailReady(onProgress);
+    await runGmailSearch(
+      'from:(mailer-daemon OR "mail delivery subsystem" OR postmaster) OR subject:(undeliverable OR "delivery status" OR "returned mail" OR "delivery failure")',
+      onProgress
+    );
+
+    const found = new Set();
+    let scanned = 0;
+    const maxMessages = 50;
+    const seenKeys = new Set();
+
+    for (let pass = 0; pass < 8 && scanned < maxMessages; pass += 1) {
+      const rows = gmailMessageRows();
+      const bounceRows = rows.filter((row) => {
+        const meta = gmailRowMeta(row);
+        const key = `${meta.from}|${meta.subject}|${meta.snippet}`.slice(0, 180);
+        if (seenKeys.has(key)) return false;
+        return SheetApi.isBounceMessageMeta(meta) || SheetApi.isBounceMessageMeta({ subject: meta.text });
+      });
+
+      if (!bounceRows.length) break;
+
+      for (const row of bounceRows) {
+        if (scanned >= maxMessages) break;
+        const meta = gmailRowMeta(row);
+        const key = `${meta.from}|${meta.subject}|${meta.snippet}`.slice(0, 180);
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        scanned += 1;
+        onProgress(`Reading bounce ${scanned}…`);
+        try {
+          await openGmailRow(row);
+          const body = gmailOpenMessageBody() || meta.text;
+          SheetApi.extractBounceRecipients(`${meta.from}\n${meta.subject}\n${body}`).forEach((email) =>
+            found.add(email)
+          );
+        } catch {
+          /* continue with next bounce */
+        }
+        await backToGmailList();
+        await randDelay(250, 500);
+      }
+
+      const scroller =
+        document.querySelector('div[role="main"] .ae4, div.AO, div[gh="tl"]') ||
+        document.querySelector('div[role="main"]');
+      if (scroller) {
+        scroller.scrollTop = Math.min(scroller.scrollTop + 700, scroller.scrollHeight);
+        await sleep(500);
+      } else break;
+    }
+
+    const emails = [...found].sort();
+    onProgress(`Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${scanned} message${scanned === 1 ? '' : 's'}.`);
+    return { emails, scanned };
+  }
+
   global.CVListGmail = {
     platformName: 'Gmail',
     supportsSchedule: true,
@@ -1819,6 +1988,7 @@
     normalizeEmail,
     scheduleCard,
     sendCard,
+    scanBounces,
     findComposeButton,
     latestCompose,
     queryAllDeep,
