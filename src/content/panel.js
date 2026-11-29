@@ -59,6 +59,7 @@
     bounces: [],
     bouncesScanned: 0,
     bouncesLoading: false,
+    bouncesStopRequested: false,
     bouncesError: '',
     bouncesStatus: ''
   };
@@ -1108,8 +1109,14 @@
         <div class="scroll">
           <p class="hint">Scan delivery-failure messages in this inbox for failed recipient addresses, then export them.</p>
           <div class="toolbar">
-            <button type="button" class="primary" id="scanBouncesBtn" ${loading ? 'disabled' : ''}>${
-              loading ? 'Scanning…' : 'Scan bounces'
+            <button type="button" class="${loading ? 'secondary stop-btn' : 'primary'}" id="scanBouncesBtn" ${
+              loading && state.bouncesStopRequested ? 'disabled' : ''
+            }>${
+              loading
+                ? state.bouncesStopRequested
+                  ? 'Stopping…'
+                  : 'Stop'
+                : 'Scan bounces'
             }</button>
             <button type="button" class="secondary" id="saveBouncesBtn" ${
               !emails.length || loading ? 'disabled' : ''
@@ -1154,12 +1161,28 @@
         </div>
       </div>`;
 
-    root.getElementById('scanBouncesBtn')?.addEventListener('click', () => void scanBounces());
+    root.getElementById('scanBouncesBtn')?.addEventListener('click', () => {
+      if (state.bouncesLoading) {
+        if (!state.bouncesStopRequested) {
+          state.bouncesStopRequested = true;
+          const btn = root.getElementById('scanBouncesBtn');
+          if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Stopping…';
+          }
+          state.bouncesStatus = 'Stopping after current message…';
+          const line = root.querySelector('.status-line');
+          if (line) line.textContent = state.bouncesStatus;
+        }
+        return;
+      }
+      void startBounceScan();
+    });
     root.getElementById('saveBouncesBtn')?.addEventListener('click', () => saveBouncesXlsx());
     root.getElementById('clearBouncesBtn')?.addEventListener('click', () => void clearBounces());
   }
 
-  async function scanBounces() {
+  async function startBounceScan() {
     if (state.bouncesLoading || state.busy) return;
     const mail = Mail();
     if (!mail || typeof mail.scanBounces !== 'function') {
@@ -1167,6 +1190,7 @@
       return;
     }
     state.bouncesLoading = true;
+    state.bouncesStopRequested = false;
     state.bouncesError = '';
     state.bounces = [];
     state.bouncesScanned = 0;
@@ -1175,23 +1199,40 @@
     render();
     try {
       await mail.waitUntilGmailReady((msg) => {
+        if (state.bouncesStopRequested) return;
         state.bouncesStatus = msg;
         const line = root.getElementById('body')?.querySelector('.status-line');
         if (line) line.textContent = msg;
       });
-      const result = await mail.scanBounces((msg) => {
-        state.bouncesStatus = msg;
-        const line = root.getElementById('body')?.querySelector('.status-line');
-        if (line) line.textContent = msg;
-      });
+      const result = await mail.scanBounces(
+        (msg) => {
+          state.bouncesStatus = msg;
+          const line = root.getElementById('body')?.querySelector('.status-line');
+          if (line) line.textContent = msg;
+        },
+        () => state.bouncesStopRequested
+      );
       state.bounces = Array.isArray(result?.emails) ? result.emails : [];
       state.bouncesScanned = Number(result?.scanned) || 0;
       const attempted = Number(result?.attempted) || state.bouncesScanned;
-      state.bouncesStatus = `Found ${state.bounces.length} bounced address${
-        state.bounces.length === 1 ? '' : 'es'
-      } in ${state.bouncesScanned} message${state.bouncesScanned === 1 ? '' : 's'}.`;
+      const stopped = Boolean(result?.stopped);
+      state.bouncesStatus = stopped
+        ? `Stopped · ${state.bounces.length} address${state.bounces.length === 1 ? '' : 'es'} from ${
+            state.bouncesScanned
+          } message${state.bouncesScanned === 1 ? '' : 's'}.`
+        : `Found ${state.bounces.length} bounced address${state.bounces.length === 1 ? '' : 'es'} in ${
+            state.bouncesScanned
+          } message${state.bouncesScanned === 1 ? '' : 's'}.`;
       await persistBounces();
-      if (state.bounces.length) {
+      if (stopped) {
+        toast(
+          'ok',
+          'Stopped',
+          state.bounces.length
+            ? `Kept ${state.bounces.length} address${state.bounces.length === 1 ? '' : 'es'} found so far.`
+            : 'Scan stopped. No addresses yet.'
+        );
+      } else if (state.bounces.length) {
         toast('ok', 'Scan complete', `${state.bounces.length} unique address${state.bounces.length === 1 ? '' : 'es'}`);
       } else if (attempted > 0 || state.bouncesScanned > 0) {
         toast(
@@ -1211,6 +1252,7 @@
       toast('err', 'Scan failed', state.bouncesError);
     } finally {
       state.bouncesLoading = false;
+      state.bouncesStopRequested = false;
       render();
     }
   }

@@ -2073,16 +2073,22 @@
       });
   }
 
-  async function scanBounces(onProgress = () => {}) {
+  async function scanBounces(onProgress = () => {}, shouldStop = () => false) {
     const SheetApi = Sheet();
     if (!SheetApi || typeof SheetApi.extractBounceRecipients !== 'function') {
       throw new Error('Bounce parser is not loaded.');
     }
     await waitUntilGmailReady(onProgress);
+    if (shouldStop()) {
+      return { emails: [], scanned: 0, attempted: 0, stopped: true };
+    }
     onProgress('Searching Delivery Status Notification (newest first)…');
     // Gmail returns newest-first by default; keep the query time-ordered.
     await runGmailSearch('subject:("Delivery Status Notification")', onProgress);
     await sleep(800);
+    if (shouldStop()) {
+      return { emails: [], scanned: 0, attempted: 0, stopped: true };
+    }
 
     // Start at the top of results (newest).
     const scroller0 = bounceListScroller();
@@ -2096,6 +2102,7 @@
     const seenBodies = new Set();
     let openedOk = 0;
     let attempted = 0;
+    let stopped = false;
     const maxMessages = 100;
     let previousBody = '';
     let idlePasses = 0;
@@ -2103,6 +2110,12 @@
     onProgress('Scanning newest → oldest…');
 
     while (openedOk < maxMessages && attempted < maxMessages + 20 && idlePasses < 6) {
+      if (shouldStop()) {
+        stopped = true;
+        onProgress('Stopping…');
+        break;
+      }
+
       const ordered = listBounceRowsNewestFirst(SheetApi);
       const next = ordered.find((item) => item.id && !seenRowIds.has(item.id));
 
@@ -2131,6 +2144,11 @@
       onProgress(`Opening ${attempted} (${when})…`);
 
       const body = await openGmailRow(next.row, previousBody);
+      if (shouldStop()) {
+        stopped = true;
+        onProgress('Stopping…');
+        break;
+      }
       if (!body || gmailNoMailSelected()) {
         onProgress(`Could not open message ${attempted} (${when}), continuing…`);
         await sleep(180);
@@ -2161,11 +2179,15 @@
 
     const emails = [...found].sort();
     onProgress(
-      `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
-        openedOk === 1 ? '' : 's'
-      } (newest → oldest).`
+      stopped
+        ? `Stopped · ${emails.length} address${emails.length === 1 ? '' : 'es'} from ${openedOk} message${
+            openedOk === 1 ? '' : 's'
+          }.`
+        : `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
+            openedOk === 1 ? '' : 's'
+          } (newest → oldest).`
     );
-    return { emails, scanned: openedOk, attempted };
+    return { emails, scanned: openedOk, attempted, stopped };
   }
 
   global.CVListGmail = {

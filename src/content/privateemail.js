@@ -1325,22 +1325,25 @@
     return privateOpenMessageBody();
   }
 
-  async function scanBounces(onProgress = () => {}) {
+  async function scanBounces(onProgress = () => {}, shouldStop = () => false) {
     const SheetApi = Sheet();
     if (!SheetApi || typeof SheetApi.extractBounceRecipients !== 'function') {
       throw new Error('Bounce parser is not loaded.');
     }
     await waitUntilReady(onProgress);
+    if (shouldStop()) return { emails: [], scanned: 0, attempted: 0, stopped: true };
     onProgress('Searching Delivery Status Notification…');
     await runPrivateSearch(
       '"Delivery Status Notification" OR mailer-daemon OR undeliverable OR "delivery status"',
       onProgress
     );
     await sleep(600);
+    if (shouldStop()) return { emails: [], scanned: 0, attempted: 0, stopped: true };
 
     const found = new Set();
     let scanned = 0;
     let openedOk = 0;
+    let stopped = false;
     const maxMessages = 50;
     let previousBody = '';
     let consecutiveMisses = 0;
@@ -1357,6 +1360,11 @@
     );
 
     for (let index = 0; index < maxMessages && consecutiveMisses < 4; index += 1) {
+      if (shouldStop()) {
+        stopped = true;
+        onProgress('Stopping…');
+        break;
+      }
       rows = bounceRows();
       if (!rows.length && index === 0) rows = privateMessageRows().slice(0, 30);
       if (!rows.length) {
@@ -1369,6 +1377,11 @@
       scanned += 1;
       onProgress(`Opening ${scanned}/${Math.min(Math.max(rows.length, scanned), maxMessages)}…`);
       const body = await openPrivateRow(row, previousBody);
+      if (shouldStop()) {
+        stopped = true;
+        onProgress('Stopping…');
+        break;
+      }
       if (!body) {
         onProgress(`Could not open message ${scanned}, skipping…`);
         consecutiveMisses += 1;
@@ -1404,11 +1417,15 @@
 
     const emails = [...found].sort();
     onProgress(
-      `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
-        openedOk === 1 ? '' : 's'
-      }.`
+      stopped
+        ? `Stopped · ${emails.length} address${emails.length === 1 ? '' : 'es'} from ${openedOk} message${
+            openedOk === 1 ? '' : 's'
+          }.`
+        : `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
+            openedOk === 1 ? '' : 's'
+          }.`
     );
-    return { emails, scanned: openedOk, attempted: scanned };
+    return { emails, scanned: openedOk, attempted: scanned, stopped };
   }
 
   const api = {
