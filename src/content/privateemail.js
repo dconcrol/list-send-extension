@@ -1271,8 +1271,9 @@
       row.querySelector('[data-zid], [data-id], [data-message-id]')?.getAttribute('data-zid') ||
       row.querySelector('[data-zid], [data-id], [data-message-id]')?.getAttribute('data-id') ||
       '';
-    if (attr) return `id:${attr}`;
     const text = (row.innerText || '').replace(/\s+/g, ' ').trim();
+    // Include preview text so identical list chrome / shared zids don't collapse rows.
+    if (attr) return `id:${attr}|${text.slice(0, 120)}`;
     return `row:${text.slice(0, 280)}`;
   }
 
@@ -1382,28 +1383,34 @@
     const host = document.getElementById('cvlist-host');
     const prev = host ? host.style.pointerEvents : '';
     if (host) host.style.pointerEvents = 'none';
+    const targets = [
+      row.querySelector(
+        'a, [data-zid*="subject" i], .spm-message-list-item__subject, .gb-list-item-subject, .subject'
+      ),
+      row.querySelector('[data-zid*="message" i], .spm-mail-list-item__content'),
+      row
+    ].filter(Boolean);
+
     try {
-      // Prefer the subject/title cell so we open the message, not only toggle a checkbox.
-      const openTarget =
-        row.querySelector(
-          'a, [data-zid*="subject" i], .spm-message-list-item__subject, .gb-list-item-subject, .subject'
-        ) || row;
-      const ok = await trustedClick(openTarget);
-      if (!ok) clickElement(openTarget);
+      for (const openTarget of targets) {
+        const ok = await trustedClick(openTarget);
+        if (!ok) clickElement(openTarget);
+        const ready = await waitFor(() => {
+          const body = privateOpenMessageBody();
+          if (body.length < 40) return false;
+          if (!/failed permanently\s*:|delivering your message to/i.test(body)) return false;
+          if (previousBody && body === previousBody) return false;
+          return true;
+        }, {
+          timeoutMs: 4000,
+          intervalMs: 180,
+          label: 'opened bounce message'
+        }).catch(() => null);
+        if (ready) break;
+      }
     } finally {
       if (host) host.style.pointerEvents = prev || '';
     }
-    await waitFor(() => {
-      const body = privateOpenMessageBody();
-      if (body.length < 40) return false;
-      if (!/failed permanently\s*:|delivering your message to/i.test(body)) return false;
-      if (previousBody && body === previousBody) return false;
-      return true;
-    }, {
-      timeoutMs: 12000,
-      intervalMs: 200,
-      label: 'opened bounce message'
-    }).catch(() => null);
     await sleep(250);
     await waitFor(() => {
       const SheetApi = Sheet();

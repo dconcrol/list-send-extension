@@ -1894,8 +1894,13 @@
   }
 
   function gmailNoMailSelected() {
-    const main = document.querySelector('div[role="main"]') || document.body;
-    return /no mail selected/i.test(main?.innerText || '');
+    // Only the empty-state label — not a broad main.innerText scan (too many false hits).
+    const nodes = document.querySelectorAll('div[role="main"] div, div[role="main"] span, div[role="main"] h2');
+    for (const el of nodes) {
+      if (!visible(el)) continue;
+      if (/^no mail selected\.?$/i.test((el.textContent || '').replace(/\s+/g, ' ').trim())) return true;
+    }
+    return false;
   }
 
   function gmailOpenMessageBody() {
@@ -1906,9 +1911,19 @@
       if (text.length > 12) parts.push(text);
     };
 
-    // Prefer the message body only (not the header To:/Cc: strip).
+    // Prefer the *currently displayed* message body only (avoid stale .a3s from prior opens).
+    const active =
+      document.querySelector('div[role="main"] .adn .a3s.aiL, div[role="main"] .ads .a3s.aiL') ||
+      document.querySelector('div[role="main"] [data-message-id] .a3s.aiL, div[role="main"] [data-message-id] .a3s') ||
+      document.querySelector('div[role="main"] .ii.gt .a3s.aiL, div[role="main"] .ii.gt .a3s');
+    if (active) {
+      pushText(active);
+      const text = parts.join('\n').trim();
+      if (/failed permanently|delivering your message to/i.test(text)) return text;
+    }
+
     for (const el of document.querySelectorAll(
-      'div.a3s.aiL, div.a3s, .ii.gt div.a3s, [data-message-id] .a3s, div[role="listitem"] .a3s, .adn .a3s'
+      'div[role="main"] div.a3s.aiL, div[role="main"] div.a3s, div[role="main"] .ii.gt div.a3s, div[role="main"] [data-message-id] .a3s, div[role="main"] .adn .a3s'
     )) {
       pushText(el);
     }
@@ -2000,61 +2015,123 @@
     return /failed permanently\s*:|delivering your message to/i.test(body);
   }
 
+  function gmailRowOpenTarget(row) {
+    if (!row) return null;
+    // Never click the checkbox / star — that selects without opening.
+    const avoid = '.oZ-jc, [role="checkbox"], .T-Jo, .aXw, .apU, .WA, td.oZ-x3';
+    const candidates = [
+      row.querySelector('span.bog'),
+      row.querySelector('.y6 span.bqe, span.bqe, .y6'),
+      row.querySelector('td.a4W, td.xY, .xT, .yX'),
+      row.querySelector('td.a4W span, td.xY span'),
+      ...[...row.querySelectorAll('td')].filter((td) => !td.matches(avoid) && !td.querySelector(avoid))
+    ].filter((el) => el && visible(el));
+    return candidates[0] || row;
+  }
+
+  function pressEnterOn(el) {
+    if (!el) return;
+    try {
+      el.focus?.();
+    } catch {
+      /* ignore */
+    }
+    for (const type of ['keydown', 'keyup']) {
+      el.dispatchEvent(
+        new KeyboardEvent(type, {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true
+        })
+      );
+    }
+  }
+
   async function openGmailRow(row, previousBody = '') {
     row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(150);
-    const clickable =
-      row.querySelector('span.bog, .y6 span.bqe, span.bqe, .y6, td.a4W, .xT, .yX') ||
-      row.querySelector('td.xY') ||
-      row.querySelector('td') ||
-      row;
+    await sleep(120);
 
-    await trustedActivate(clickable);
+    // Reset empty preview so a prior "No mail selected" doesn't stick.
+    if (gmailNoMailSelected()) {
+      await sleep(80);
+    }
 
-    let opened = await waitFor(() => gmailBodyReady(previousBody), {
-      timeoutMs: 10000,
-      intervalMs: 200,
-      label: 'opened bounce message'
-    }).catch(() => null);
+    const targets = [gmailRowOpenTarget(row), row.querySelector('td.a4W, td.xY'), row].filter(Boolean);
+
+    let opened = null;
+    for (const target of targets) {
+      await trustedActivate(target);
+      opened = await waitFor(() => gmailBodyReady(previousBody), {
+        timeoutMs: 4500,
+        intervalMs: 180,
+        label: 'opened bounce message'
+      }).catch(() => null);
+      if (opened) break;
+
+      // Gmail often opens on Enter when the row is focused/highlighted.
+      pressEnterOn(row);
+      pressEnterOn(document.activeElement);
+      opened = await waitFor(() => gmailBodyReady(previousBody), {
+        timeoutMs: 3500,
+        intervalMs: 180,
+        label: 'opened bounce via Enter'
+      }).catch(() => null);
+      if (opened) break;
+    }
 
     if (!opened) {
-      await trustedActivate(row);
-      opened = await waitFor(() => gmailBodyReady(previousBody), {
-        timeoutMs: 8000,
+      // Last resort: native click sequence on the subject cell.
+      const subject = gmailRowOpenTarget(row);
+      try {
+        click(subject);
+      } catch {
+        subject?.click?.();
+      }
+      await waitFor(() => gmailBodyReady(previousBody), {
+        timeoutMs: 5000,
         intervalMs: 200,
-        label: 'opened bounce message retry'
+        label: 'opened bounce native click'
       }).catch(() => null);
     }
 
     // Give the failed address line a moment to paint (often one line below the phrase).
-    await sleep(350);
+    await sleep(300);
     await waitFor(() => {
+      if (gmailNoMailSelected()) return false;
       const body = gmailOpenMessageBody();
       const SheetApi = Sheet();
       return SheetApi && SheetApi.extractBounceRecipients(body).length > 0;
     }, {
-      timeoutMs: 2500,
+      timeoutMs: 3500,
       intervalMs: 200,
       label: 'failed address text'
     }).catch(() => null);
 
+    if (gmailNoMailSelected()) return '';
     return gmailOpenMessageBody();
   }
 
   function gmailRowStableId(row) {
     if (!row) return '';
-    const attr =
+    const msg =
       row.getAttribute('data-legacy-message-id') ||
+      row.querySelector('[data-legacy-message-id]')?.getAttribute('data-legacy-message-id') ||
+      '';
+    if (msg) return `msg:${msg}`;
+    const thread =
       row.getAttribute('data-legacy-thread-id') ||
       row.getAttribute('data-thread-id') ||
-      row.querySelector('[data-legacy-message-id]')?.getAttribute('data-legacy-message-id') ||
       row.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') ||
       row.querySelector('[data-thread-id]')?.getAttribute('data-thread-id') ||
       '';
-    if (attr) return `id:${attr}`;
-    if (row.id) return `dom:${row.id}`;
     const date = gmailRowDateLabel(row);
     const text = (row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    // Thread id alone collapses many DSNs into one — always mix in time + preview.
+    if (thread) return `thr:${thread}|${date}|${text.slice(0, 80)}`;
+    if (row.id) return `dom:${row.id}|${date}|${text.slice(0, 40)}`;
     return `row:${date}|${text}`;
   }
 
