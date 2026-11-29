@@ -1010,6 +1010,9 @@
       state.editingTpl = null;
       render();
     });
+    root.querySelectorAll('[data-copy-tpl]').forEach((btn) => {
+      btn.addEventListener('click', () => void copyTemplate(btn.dataset.copyTpl));
+    });
     root.querySelectorAll('[data-edit-tpl]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.editingTpl = state.templates.find((t) => t.id === btn.dataset.editTpl) || null;
@@ -1032,12 +1035,35 @@
           <div class="kind">${esc(t.kind)}</div>
           <pre>${esc(t.content)}</pre>
           <div class="tpl-actions">
+            <button type="button" class="secondary" data-copy-tpl="${esc(t.id)}">Copy</button>
             <button type="button" class="secondary" data-edit-tpl="${esc(t.id)}">Edit</button>
             <button type="button" class="ghost" data-del-tpl="${esc(t.id)}">Delete</button>
           </div>
         </article>`
       )
       .join('')}</div>`;
+  }
+
+  async function copyTemplate(id) {
+    const tpl = state.templates.find((t) => t.id === id);
+    if (!tpl) return;
+    const text = String(tpl.content || '');
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+        document.documentElement.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast('ok', 'Copied', tpl.kind === 'title' ? 'Title template' : 'Content template');
+    } catch (err) {
+      toast('err', 'Copy failed', err.message || 'Could not copy.');
+    }
   }
 
   async function saveTemplate() {
@@ -1119,7 +1145,7 @@
                 : 'Scan bounces'
             }</button>
             <button type="button" class="secondary" id="saveBouncesBtn" ${
-              !emails.length || loading ? 'disabled' : ''
+              !emails.length ? 'disabled' : ''
             }>Save .xlsx</button>
             <button type="button" class="ghost" id="clearBouncesBtn" ${
               !emails.length || loading ? 'disabled' : ''
@@ -1182,6 +1208,50 @@
     root.getElementById('clearBouncesBtn')?.addEventListener('click', () => void clearBounces());
   }
 
+  function bounceRowsHtml(emails) {
+    return (emails || [])
+      .map(
+        (email, i) => `
+        <tr>
+          <td class="col-no">${i + 1}</td>
+          <td class="col-email">${esc(email)}</td>
+          <td class="col-status"><span class="status-pill bounced">bounced</span></td>
+        </tr>`
+      )
+      .join('');
+  }
+
+  function patchBounceLiveResults() {
+    if (state.page !== 'bounces') return;
+    const emails = state.bounces || [];
+    const scroll = body.querySelector('.bounces-page .scroll');
+    if (!scroll) return;
+
+    let wrap = scroll.querySelector('.bounce-table-wrap');
+    const empty = scroll.querySelector('.empty');
+    if (emails.length) {
+      if (empty) empty.remove();
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.className = 'table-wrap bounce-table-wrap';
+        wrap.innerHTML = `
+          <table class="mail-table bounce-table">
+            <thead><tr><th class="col-no">#</th><th>Email</th><th class="col-status">Status</th></tr></thead>
+            <tbody></tbody>
+          </table>`;
+        scroll.appendChild(wrap);
+      }
+      const tbody = wrap.querySelector('tbody');
+      if (tbody) tbody.innerHTML = bounceRowsHtml(emails);
+    }
+
+    const saveBtn = root.getElementById('saveBouncesBtn');
+    if (saveBtn) saveBtn.disabled = !emails.length;
+
+    const line = root.querySelector('.status-line');
+    if (line && state.bouncesStatus) line.textContent = state.bouncesStatus;
+  }
+
   async function startBounceScan() {
     if (state.bouncesLoading || state.busy) return;
     const mail = Mail();
@@ -1205,10 +1275,16 @@
         if (line) line.textContent = msg;
       });
       const result = await mail.scanBounces(
-        (msg) => {
+        (msg, partial) => {
           state.bouncesStatus = msg;
-          const line = root.getElementById('body')?.querySelector('.status-line');
-          if (line) line.textContent = msg;
+          if (partial && Array.isArray(partial.emails)) {
+            state.bounces = partial.emails;
+            if (partial.scanned != null) state.bouncesScanned = Number(partial.scanned) || 0;
+            patchBounceLiveResults();
+          } else {
+            const line = root.getElementById('body')?.querySelector('.status-line');
+            if (line) line.textContent = msg;
+          }
         },
         () => state.bouncesStopRequested
       );

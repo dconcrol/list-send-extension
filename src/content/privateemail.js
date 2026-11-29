@@ -1399,7 +1399,11 @@
       previousBody = body;
       openedOk += 1;
       SheetApi.extractBounceRecipients(body).forEach((email) => found.add(email));
-      onProgress(`Opened ${openedOk} · ${found.size} address${found.size === 1 ? '' : 'es'}`);
+      const live = [...found].sort();
+      onProgress(`Opened ${openedOk} · ${found.size} address${found.size === 1 ? '' : 'es'}`, {
+        emails: live,
+        scanned: openedOk
+      });
       await sleep(120);
 
       if (index >= rows.length - 1) {
@@ -1423,7 +1427,8 @@
           }.`
         : `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
             openedOk === 1 ? '' : 's'
-          }.`
+          }.`,
+      { emails, scanned: openedOk }
     );
     return { emails, scanned: openedOk, attempted: scanned, stopped };
   }

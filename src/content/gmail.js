@@ -2169,10 +2169,12 @@
       seenBodies.add(bodyKey);
 
       emails.forEach((email) => found.add(email));
+      const live = [...found].sort();
       onProgress(
         emails.length
           ? `Opened ${openedOk} (${when}) · ${found.size} address${found.size === 1 ? '' : 'es'}`
-          : `Opened ${openedOk} (${when}) · no address in body · ${found.size} total`
+          : `Opened ${openedOk} (${when}) · no address in body · ${found.size} total`,
+        { emails: live, scanned: openedOk }
       );
       await sleep(160);
     }
@@ -2185,7 +2187,8 @@
           }.`
         : `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${openedOk} message${
             openedOk === 1 ? '' : 's'
-          } (newest → oldest).`
+          } (newest → oldest).`,
+      { emails, scanned: openedOk }
     );
     return { emails, scanned: openedOk, attempted, stopped };
   }
