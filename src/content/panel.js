@@ -1010,49 +1010,71 @@
       state.editingTpl = null;
       render();
     });
-    root.querySelectorAll('[data-copy-tpl]').forEach((btn) => {
-      btn.addEventListener('click', () => void copyTemplate(btn.dataset.copyTpl));
-    });
-    root.querySelectorAll('[data-edit-tpl]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = String(btn.dataset.editTpl || '');
-        state.editingTpl = state.templates.find((t) => String(t.id) === id) || null;
-        render();
-      });
-    });
-    root.querySelectorAll('[data-del-tpl]').forEach((btn) => {
-      btn.addEventListener('click', () => void deleteTemplate(btn.dataset.delTpl));
+
+    // Event delegation — survives re-renders and always hits Copy/Edit/Delete.
+    const scroll = root.getElementById('tplScroll');
+    scroll?.addEventListener('click', (event) => {
+      const btn = event.target?.closest?.('[data-copy-tpl], [data-edit-tpl], [data-del-tpl]');
+      if (!btn || !scroll.contains(btn)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (btn.hasAttribute('data-copy-tpl')) {
+        void copyTemplate(btn.getAttribute('data-copy-tpl'));
+        return;
+      }
+      if (btn.hasAttribute('data-edit-tpl')) {
+        startEditTemplate(btn.getAttribute('data-edit-tpl'));
+        return;
+      }
+      if (btn.hasAttribute('data-del-tpl')) {
+        void deleteTemplate(btn.getAttribute('data-del-tpl'));
+      }
     });
 
     if (editing) {
       const form = root.getElementById('tplForm');
       const ta = root.getElementById('tplContent');
       form?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-      ta?.focus();
-      try {
-        const len = ta?.value?.length || 0;
-        ta?.setSelectionRange(len, len);
-      } catch {
-        /* ignore */
-      }
+      requestAnimationFrame(() => {
+        ta?.focus();
+        try {
+          const len = ta?.value?.length || 0;
+          ta?.setSelectionRange(0, len);
+        } catch {
+          /* ignore */
+        }
+      });
     }
+  }
+
+  function startEditTemplate(id) {
+    const key = String(id || '');
+    const tpl = state.templates.find((t) => String(t.id) === key);
+    if (!tpl) {
+      toast('err', 'Edit failed', 'Template not found.');
+      return;
+    }
+    // Clone so edits in the form are not lost if storage refreshes the list.
+    state.editingTpl = { ...tpl, id: String(tpl.id), content: String(tpl.content || ''), kind: tpl.kind };
+    state.page = 'templates';
+    render();
   }
 
   function renderTplList(list, kind) {
     if (!list.length) {
       return `<div class="empty"><p>No ${kind} templates yet.</p></div>`;
     }
-    const kindLabel = kind === 'title' ? 'Title' : 'Content template';
+    const kindLabel = kind === 'title' ? 'Title' : 'Content templates';
     return `<div class="cards">${list
       .map(
         (t) => `
         <article class="tpl-card${state.editingTpl && String(state.editingTpl.id) === String(t.id) ? ' is-editing' : ''}">
           <div class="tpl-card-head">
             <div class="kind">${esc(kindLabel)}</div>
-            <div class="tpl-actions">
-              <button type="button" class="secondary" data-copy-tpl="${esc(String(t.id))}">Copy</button>
-              <button type="button" class="secondary" data-edit-tpl="${esc(String(t.id))}">Edit</button>
-              <button type="button" class="ghost" data-del-tpl="${esc(String(t.id))}">Delete</button>
+            <div class="tpl-actions" role="group" aria-label="Template actions">
+              <button type="button" class="secondary tpl-btn" data-copy-tpl="${esc(String(t.id))}">Copy</button>
+              <button type="button" class="secondary tpl-btn" data-edit-tpl="${esc(String(t.id))}">Edit</button>
+              <button type="button" class="secondary tpl-btn tpl-btn-del" data-del-tpl="${esc(String(t.id))}">Delete</button>
             </div>
           </div>
           <pre>${esc(t.content)}</pre>
@@ -1062,7 +1084,7 @@
   }
 
   async function copyTemplate(id) {
-    const tpl = state.templates.find((t) => t.id === id);
+    const tpl = state.templates.find((t) => String(t.id) === String(id));
     if (!tpl) return;
     const text = String(tpl.content || '');
     try {

@@ -979,20 +979,24 @@ button.wide {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   margin-bottom: 8px;
   min-width: 0;
 }
 
 .tpl-card .kind {
-  flex: 0 1 auto;
-  min-width: 0;
-  font-size: 9px;
+  flex: 1 1 auto;
+  min-width: 4.5rem;
+  font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--copper);
   margin: 0;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tpl-card pre {
@@ -1020,17 +1024,39 @@ button.wide {
 .tpl-actions {
   display: flex;
   flex: 0 0 auto;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   margin: 0;
   justify-content: flex-end;
+  align-items: center;
 }
 
-.tpl-actions .secondary,
-.tpl-actions .ghost {
+.tpl-actions .tpl-btn {
   height: 28px;
   padding: 0 10px;
   font-size: 10px;
+  font-weight: 700;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ivory);
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.tpl-actions .tpl-btn:hover {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.06);
+}
+
+.tpl-actions .tpl-btn-del {
+  color: #b42318;
+  border-color: rgba(180, 35, 24, 0.28);
+}
+
+.tpl-actions .tpl-btn-del:hover {
+  border-color: rgba(180, 35, 24, 0.45);
+  background: rgba(180, 35, 24, 0.06);
 }
 
 .sch-actions {
