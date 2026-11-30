@@ -2056,11 +2056,10 @@
 
   async function openGmailRow(row, previousBody = '') {
     row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(120);
+    await sleep(180);
 
-    // Reset empty preview so a prior "No mail selected" doesn't stick.
     if (gmailNoMailSelected()) {
-      await sleep(80);
+      await sleep(100);
     }
 
     const targets = [gmailRowOpenTarget(row), row.querySelector('td.a4W, td.xY'), row].filter(Boolean);
@@ -2069,25 +2068,23 @@
     for (const target of targets) {
       await trustedActivate(target);
       opened = await waitFor(() => gmailBodyReady(previousBody), {
-        timeoutMs: 4500,
-        intervalMs: 180,
+        timeoutMs: 8000,
+        intervalMs: 200,
         label: 'opened bounce message'
       }).catch(() => null);
       if (opened) break;
 
-      // Gmail often opens on Enter when the row is focused/highlighted.
       pressEnterOn(row);
       pressEnterOn(document.activeElement);
       opened = await waitFor(() => gmailBodyReady(previousBody), {
-        timeoutMs: 3500,
-        intervalMs: 180,
+        timeoutMs: 6000,
+        intervalMs: 200,
         label: 'opened bounce via Enter'
       }).catch(() => null);
       if (opened) break;
     }
 
     if (!opened) {
-      // Last resort: native click sequence on the subject cell.
       const subject = gmailRowOpenTarget(row);
       try {
         click(subject);
@@ -2095,27 +2092,62 @@
         subject?.click?.();
       }
       await waitFor(() => gmailBodyReady(previousBody), {
-        timeoutMs: 5000,
+        timeoutMs: 6000,
         intervalMs: 200,
         label: 'opened bounce native click'
       }).catch(() => null);
     }
 
-    // Give the failed address line a moment to paint (often one line below the phrase).
-    await sleep(300);
+    if (gmailNoMailSelected()) return '';
+    return gmailOpenMessageBody();
+  }
+
+  async function examineOpenGmailBody(previousBody = '', onProgress = () => {}) {
+    const SheetApi = Sheet();
+    onProgress('Waiting for message body to finish loading…');
+
+    await waitFor(() => gmailBodyReady(previousBody), {
+      timeoutMs: 10000,
+      intervalMs: 220,
+      label: 'DSN body visible'
+    }).catch(() => null);
+
+    let last = '';
+    let stable = 0;
+    const start = Date.now();
+    while (Date.now() - start < 8000) {
+      if (gmailNoMailSelected()) break;
+      const body = gmailOpenMessageBody();
+      if (body && body === last && /failed permanently|delivering your message to|temporary problem delivering/i.test(body)) {
+        stable += 1;
+        if (stable >= 3) break;
+      } else {
+        stable = 0;
+        last = body;
+      }
+      await sleep(250);
+    }
+
+    onProgress('Examining failed address in this message…');
     await waitFor(() => {
       if (gmailNoMailSelected()) return false;
       const body = gmailOpenMessageBody();
-      const SheetApi = Sheet();
       return SheetApi && SheetApi.extractBounceRecipients(body).length > 0;
     }, {
-      timeoutMs: 3500,
-      intervalMs: 200,
+      timeoutMs: 6000,
+      intervalMs: 220,
       label: 'failed address text'
     }).catch(() => null);
 
+    await sleep(400);
     if (gmailNoMailSelected()) return '';
     return gmailOpenMessageBody();
+  }
+
+  async function openAndExamineGmailRow(row, previousBody = '', onProgress = () => {}) {
+    onProgress('Opening this bounce message…');
+    await openGmailRow(row, previousBody);
+    return examineOpenGmailBody(previousBody, onProgress);
   }
 
   function gmailRowStableId(row) {
@@ -2211,7 +2243,7 @@
     let idlePasses = 0;
     const maxIdlePasses = 16;
 
-    onProgress('Opening every bounce message (newest → oldest)…');
+    onProgress('Opening and fully examining one bounce message at a time…');
 
     while (attempted < maxMessages + 80 && idlePasses < maxIdlePasses) {
       if (shouldStop()) {
@@ -2246,9 +2278,13 @@
       attempted += 1;
       const when = next.dateLabel || 'unknown time';
 
-      // Always open — do not skip via list preview.
-      onProgress(`Opening ${attempted} (${when})…`);
-      const body = await openGmailRow(next.row, previousBody);
+      // Fully open + stabilize + parse THIS message before the next.
+      const body = await openAndExamineGmailRow(next.row, previousBody, (msg) => {
+        onProgress(`#${attempted} (${when}): ${msg}`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
+      });
       if (shouldStop()) {
         stopped = true;
         onProgress('Stopping…');
@@ -2256,11 +2292,11 @@
       }
       let emails = body ? excludeOwnMailbox(SheetApi.extractBounceRecipients(body)) : [];
       if (!body || gmailNoMailSelected() || !emails.length) {
-        onProgress(`Opened attempt ${attempted} (${when}) — no failed address, continuing…`, {
+        onProgress(`#${attempted} (${when}): examined — no failed address. Next…`, {
           emails: [...found].sort(),
           scanned: openedOk
         });
-        await sleep(120);
+        await sleep(350);
         continue;
       }
       previousBody = body;
@@ -2270,22 +2306,22 @@
       const bodyKey = emails.join('|');
       if (seenBodies.has(bodyKey)) {
         matched += 1;
-        onProgress(`Opened ${openedOk} · duplicate address set · ${found.size} unique`, {
+        onProgress(`#${attempted}: done (duplicate) · ${found.size} unique. Next…`, {
           emails: [...found].sort(),
           scanned: openedOk
         });
-        await sleep(80);
+        await sleep(400);
         continue;
       }
       seenBodies.add(bodyKey);
 
       matched += 1;
       emails.forEach((email) => found.add(email));
-      onProgress(`Opened ${openedOk} (${when}) · ${found.size} failed addresses`, {
+      onProgress(`#${attempted}: done · ${found.size} failed addresses. Next…`, {
         emails: [...found].sort(),
         scanned: openedOk
       });
-      await sleep(140);
+      await sleep(450);
     }
 
     const emails = [...found].sort();

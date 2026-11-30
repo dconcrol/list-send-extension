@@ -1426,7 +1426,7 @@
 
   async function openPrivateRow(row, previousBody = '') {
     row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(180);
+    await sleep(220);
     const host = document.getElementById('cvlist-host');
     const prev = host ? host.style.pointerEvents : '';
     if (host) host.style.pointerEvents = 'none';
@@ -1451,18 +1451,17 @@
         let ok = await trustedClick(openTarget);
         if (!ok) clickElement(openTarget);
         let ready = await waitFor(bodyReady, {
-          timeoutMs: 5000,
-          intervalMs: 160,
+          timeoutMs: 8000,
+          intervalMs: 200,
           label: 'opened bounce message'
         }).catch(() => null);
         if (ready) break;
 
-        // Second click (some PE rows need double activation).
         ok = await trustedClick(openTarget);
         if (!ok) clickElement(openTarget);
         ready = await waitFor(bodyReady, {
-          timeoutMs: 4500,
-          intervalMs: 160,
+          timeoutMs: 6000,
+          intervalMs: 200,
           label: 'opened bounce message retry'
         }).catch(() => null);
         if (ready) break;
@@ -1470,17 +1469,66 @@
     } finally {
       if (host) host.style.pointerEvents = prev || '';
     }
-    await sleep(300);
+    return privateOpenMessageBody();
+  }
+
+  /** Wait until the open DSN body stops changing, then parse — one message fully done. */
+  async function examineOpenPrivateBody(previousBody = '', onProgress = () => {}) {
+    const SheetApi = Sheet();
+    onProgress('Waiting for message body to finish loading…');
+
+    // Body must appear and differ from the previous message.
     await waitFor(() => {
-      const SheetApi = Sheet();
+      const body = privateOpenMessageBody();
+      if (body.length < 40) return false;
+      if (!DSN_BODY_RE.test(body)) return false;
+      if (previousBody && body === previousBody) return false;
+      return true;
+    }, {
+      timeoutMs: 10000,
+      intervalMs: 220,
+      label: 'DSN body visible'
+    }).catch(() => null);
+
+    // Stabilize: same text for several polls so we don't parse a half-loaded body.
+    let last = '';
+    let stable = 0;
+    const start = Date.now();
+    while (Date.now() - start < 8000) {
+      const body = privateOpenMessageBody();
+      if (body && body === last && DSN_BODY_RE.test(body)) {
+        stable += 1;
+        if (stable >= 3) break;
+      } else {
+        stable = 0;
+        last = body;
+      }
+      await sleep(250);
+    }
+
+    onProgress('Examining failed address in this message…');
+    await waitFor(() => {
       const body = privateOpenMessageBody();
       return SheetApi && SheetApi.extractBounceRecipients(body).length > 0;
     }, {
-      timeoutMs: 5000,
-      intervalMs: 180,
+      timeoutMs: 6000,
+      intervalMs: 220,
       label: 'failed address text'
     }).catch(() => null);
+
+    // Brief hold so the UI shows the finished message before we leave it.
+    await sleep(400);
     return privateOpenMessageBody();
+  }
+
+  async function openAndExaminePrivateRow(row, previousBody = '', onProgress = () => {}) {
+    onProgress('Opening this bounce message…');
+    let body = await openPrivateRow(row, previousBody);
+    if (!body || !DSN_BODY_RE.test(body) || (previousBody && body === previousBody)) {
+      // One more open attempt before examining.
+      body = await openPrivateRow(row, previousBody);
+    }
+    return examineOpenPrivateBody(previousBody, onProgress);
   }
 
   function privateListScroller() {
@@ -1585,7 +1633,7 @@
       await sleep(280);
     }
 
-    onProgress('Opening every bounce message…');
+    onProgress('Opening and fully examining one bounce message at a time…');
 
     while (attempted < maxMessages + 120 && idlePasses < maxIdlePasses) {
       if (shouldStop()) {
@@ -1604,7 +1652,7 @@
       });
 
       onProgress(
-        `Opening ${attempted + (next ? 1 : 0)} · opened ${openedOk} · ${found.size} failed addresses · visible ${rows.length}`,
+        `Message ${attempted + (next ? 1 : 0)} · examined ${openedOk} · ${found.size} failed addresses · visible ${rows.length}`,
         { emails: [...found].sort(), scanned: openedOk }
       );
 
@@ -1628,7 +1676,7 @@
         });
         if (moved || hasUnseen) idlePasses = 0;
         else {
-          onProgress(`Loading more bounce rows to open… (${idlePasses}/${maxIdlePasses} idle · opened ${openedOk})`, {
+          onProgress(`Loading more bounce rows… (${idlePasses}/${maxIdlePasses} idle · examined ${openedOk})`, {
             emails: [...found].sort(),
             scanned: openedOk
           });
@@ -1640,17 +1688,19 @@
       seenRowIds.add(rowId);
       attempted += 1;
 
-      // Always open — list previews are incomplete; every bounce needs its body.
-      onProgress(`Opening bounce message ${attempted}…`, {
-        emails: [...found].sort(),
-        scanned: openedOk
+      // Fully open + stabilize + parse THIS message before touching the next.
+      const body = await openAndExaminePrivateRow(next, previousBody, (msg) => {
+        onProgress(`#${attempted}: ${msg}`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
       });
-      const body = await openPrivateRow(next, previousBody);
       if (shouldStop()) {
         stopped = true;
         onProgress('Stopping…');
         break;
       }
+
       const extracted = body ? SheetApi.extractBounceRecipients(body) : [];
       if (body && DSN_BODY_RE.test(body)) {
         openedOk += 1;
@@ -1658,24 +1708,26 @@
       }
 
       if (!extracted.length) {
-        onProgress(`Opened ${attempted} but no failed address parsed, continuing…`, {
+        onProgress(`#${attempted}: examined — no failed address found. Moving to next…`, {
           emails: [...found].sort(),
           scanned: openedOk
         });
+        await sleep(350);
         pressListKey('ArrowDown', 40);
-        await sleep(140);
+        await sleep(200);
         continue;
       }
 
       idlePasses = 0;
       matched += 1;
       extracted.forEach((email) => found.add(email));
-      onProgress(`Opened ${openedOk} · ${found.size} failed addresses`, {
+      onProgress(`#${attempted}: done · ${found.size} failed addresses. Next message…`, {
         emails: [...found].sort(),
         scanned: openedOk
       });
+      await sleep(450);
       pressListKey('ArrowDown', 40);
-      await sleep(120);
+      await sleep(250);
     }
 
     const emails = [...found].sort();
