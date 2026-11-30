@@ -1426,7 +1426,7 @@
 
   async function openPrivateRow(row, previousBody = '') {
     row.scrollIntoView({ block: 'center', inline: 'nearest' });
-    await sleep(150);
+    await sleep(180);
     const host = document.getElementById('cvlist-host');
     const prev = host ? host.style.pointerEvents : '';
     if (host) host.style.pointerEvents = 'none';
@@ -1438,34 +1438,46 @@
       row
     ].filter(Boolean);
 
+    const bodyReady = () => {
+      const body = privateOpenMessageBody();
+      if (body.length < 40) return false;
+      if (!DSN_BODY_RE.test(body)) return false;
+      if (previousBody && body === previousBody) return false;
+      return true;
+    };
+
     try {
       for (const openTarget of targets) {
-        const ok = await trustedClick(openTarget);
+        let ok = await trustedClick(openTarget);
         if (!ok) clickElement(openTarget);
-        const ready = await waitFor(() => {
-          const body = privateOpenMessageBody();
-          if (body.length < 40) return false;
-          if (!DSN_BODY_RE.test(body)) return false;
-          if (previousBody && body === previousBody) return false;
-          return true;
-        }, {
-          timeoutMs: 4000,
-          intervalMs: 180,
+        let ready = await waitFor(bodyReady, {
+          timeoutMs: 5000,
+          intervalMs: 160,
           label: 'opened bounce message'
+        }).catch(() => null);
+        if (ready) break;
+
+        // Second click (some PE rows need double activation).
+        ok = await trustedClick(openTarget);
+        if (!ok) clickElement(openTarget);
+        ready = await waitFor(bodyReady, {
+          timeoutMs: 4500,
+          intervalMs: 160,
+          label: 'opened bounce message retry'
         }).catch(() => null);
         if (ready) break;
       }
     } finally {
       if (host) host.style.pointerEvents = prev || '';
     }
-    await sleep(250);
+    await sleep(300);
     await waitFor(() => {
       const SheetApi = Sheet();
       const body = privateOpenMessageBody();
       return SheetApi && SheetApi.extractBounceRecipients(body).length > 0;
     }, {
-      timeoutMs: 4000,
-      intervalMs: 200,
+      timeoutMs: 5000,
+      intervalMs: 180,
       label: 'failed address text'
     }).catch(() => null);
     return privateOpenMessageBody();
@@ -1561,7 +1573,6 @@
     let attempted = 0;
     let matched = 0;
     let openedOk = 0;
-    let snippetHits = 0;
     let stopped = false;
     const maxMessages = 800;
     let previousBody = '';
@@ -1574,17 +1585,17 @@
       await sleep(280);
     }
 
-    onProgress('Walking bounce messages · preview first, open when needed…');
+    onProgress('Opening every bounce message…');
 
-    while (matched < maxMessages && attempted < maxMessages + 120 && idlePasses < maxIdlePasses) {
+    while (attempted < maxMessages + 120 && idlePasses < maxIdlePasses) {
       if (shouldStop()) {
         stopped = true;
         onProgress('Stopping…');
         break;
       }
+      if (matched >= maxMessages) break;
 
       const rows = privateMessageRows().filter((row) => SheetApi.isBounceMessageMeta(privateRowMeta(row)));
-      // Prefer top-to-bottom order by screen position.
       rows.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
 
       const next = rows.find((row) => {
@@ -1593,13 +1604,12 @@
       });
 
       onProgress(
-        `Bounce ${matched} matched · ${attempted} tried · ${found.size} failed addresses · visible ${rows.length}`,
-        { emails: [...found].sort(), scanned: matched }
+        `Opening ${attempted + (next ? 1 : 0)} · opened ${openedOk} · ${found.size} failed addresses · visible ${rows.length}`,
+        { emails: [...found].sort(), scanned: openedOk }
       );
 
       if (!next) {
         idlePasses += 1;
-        // Scroll list + PageDown so virtualized rows load.
         const last = rows[rows.length - 1];
         if (last) {
           last.scrollIntoView({ block: 'end', inline: 'nearest' });
@@ -1618,9 +1628,9 @@
         });
         if (moved || hasUnseen) idlePasses = 0;
         else {
-          onProgress(`Loading more bounce rows… (${idlePasses}/${maxIdlePasses} idle · seen ${seenRowIds.size})`, {
+          onProgress(`Loading more bounce rows to open… (${idlePasses}/${maxIdlePasses} idle · opened ${openedOk})`, {
             emails: [...found].sort(),
-            scanned: matched
+            scanned: openedOk
           });
         }
         continue;
@@ -1630,68 +1640,56 @@
       seenRowIds.add(rowId);
       attempted += 1;
 
-      const meta = privateRowMeta(next);
-      let extracted = SheetApi.extractBounceRecipients(
-        [meta.snippet, meta.text, meta.subject].filter(Boolean).join('\n')
-      );
-      let fromSnippet = extracted.length > 0;
-
-      if (!fromSnippet) {
-        onProgress(`Opening bounce message ${attempted}…`, {
-          emails: [...found].sort(),
-          scanned: matched
-        });
-        const body = await openPrivateRow(next, previousBody);
-        if (shouldStop()) {
-          stopped = true;
-          onProgress('Stopping…');
-          break;
-        }
-        extracted = body ? SheetApi.extractBounceRecipients(body) : [];
-        if (body && extracted.length) {
-          previousBody = body;
-          openedOk += 1;
-        }
-      } else {
-        snippetHits += 1;
+      // Always open — list previews are incomplete; every bounce needs its body.
+      onProgress(`Opening bounce message ${attempted}…`, {
+        emails: [...found].sort(),
+        scanned: openedOk
+      });
+      const body = await openPrivateRow(next, previousBody);
+      if (shouldStop()) {
+        stopped = true;
+        onProgress('Stopping…');
+        break;
+      }
+      const extracted = body ? SheetApi.extractBounceRecipients(body) : [];
+      if (body && DSN_BODY_RE.test(body)) {
+        openedOk += 1;
+        previousBody = body;
       }
 
       if (!extracted.length) {
-        onProgress(`No failed address in bounce message ${attempted}, continuing…`, {
+        onProgress(`Opened ${attempted} but no failed address parsed, continuing…`, {
           emails: [...found].sort(),
-          scanned: matched
+          scanned: openedOk
         });
-        // Advance selection so the next virtualized row can appear.
         pressListKey('ArrowDown', 40);
-        await sleep(120);
+        await sleep(140);
         continue;
       }
 
       idlePasses = 0;
       matched += 1;
       extracted.forEach((email) => found.add(email));
-      onProgress(
-        fromSnippet
-          ? `Bounce ${matched} from preview · ${found.size} failed addresses`
-          : `Bounce ${matched} opened · ${found.size} failed addresses`,
-        { emails: [...found].sort(), scanned: matched }
-      );
+      onProgress(`Opened ${openedOk} · ${found.size} failed addresses`, {
+        emails: [...found].sort(),
+        scanned: openedOk
+      });
       pressListKey('ArrowDown', 40);
-      await sleep(fromSnippet ? 40 : 100);
+      await sleep(120);
     }
 
     const emails = [...found].sort();
     onProgress(
       stopped
-        ? `Stopped · ${emails.length} failed address${emails.length === 1 ? '' : 'es'} from ${matched} bounce message${
-            matched === 1 ? '' : 's'
-          } (${snippetHits} preview, ${openedOk} opened, ${attempted} tried).`
-        : `Found ${emails.length} failed address${emails.length === 1 ? '' : 'es'} from ${matched} bounce message${
-            matched === 1 ? '' : 's'
-          } (${snippetHits} preview, ${openedOk} opened, ${attempted} tried).`,
-      { emails, scanned: matched }
+        ? `Stopped · ${emails.length} failed address${emails.length === 1 ? '' : 'es'} after opening ${openedOk} bounce message${
+            openedOk === 1 ? '' : 's'
+          } (${attempted} tried).`
+        : `Found ${emails.length} failed address${emails.length === 1 ? '' : 'es'} after opening ${openedOk} bounce message${
+            openedOk === 1 ? '' : 's'
+          } (${attempted} tried).`,
+      { emails, scanned: openedOk }
     );
-    return { emails, scanned: matched, attempted, opened: openedOk, snippetHits, stopped };
+    return { emails, scanned: openedOk, attempted, opened: openedOk, snippetHits: 0, stopped };
   }
 
   const api = {

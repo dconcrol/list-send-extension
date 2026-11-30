@@ -1298,19 +1298,14 @@
       const stopped = Boolean(result?.stopped);
       const opened = Number(result?.opened);
       const snippetHits = Number(result?.snippetHits);
-      const detail =
-        Number.isFinite(opened) || Number.isFinite(snippetHits)
-          ? ` (${Number.isFinite(snippetHits) ? snippetHits : 0} preview, ${
-              Number.isFinite(opened) ? opened : 0
-            } opened)`
+      const detail = Number.isFinite(opened)
+        ? ` after opening ${opened} bounce message${opened === 1 ? '' : 's'}`
+        : state.bouncesScanned
+          ? ` after opening ${state.bouncesScanned} bounce message${state.bouncesScanned === 1 ? '' : 's'}`
           : '';
       state.bouncesStatus = stopped
-        ? `Stopped · ${state.bounces.length} failed address${state.bounces.length === 1 ? '' : 'es'} from ${
-            state.bouncesScanned
-          } bounce message${state.bouncesScanned === 1 ? '' : 's'}${detail}.`
-        : `Found ${state.bounces.length} failed address${state.bounces.length === 1 ? '' : 'es'} from ${
-            state.bouncesScanned
-          } bounce message${state.bouncesScanned === 1 ? '' : 's'}${detail} — not the whole inbox.`;
+        ? `Stopped · ${state.bounces.length} failed address${state.bounces.length === 1 ? '' : 'es'}${detail}.`
+        : `Found ${state.bounces.length} failed address${state.bounces.length === 1 ? '' : 'es'}${detail}.`;
       await persistBounces();
       if (stopped) {
         toast(

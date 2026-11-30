@@ -2204,27 +2204,28 @@
     const seenBodies = new Set();
     let matched = 0;
     let openedOk = 0;
-    let snippetHits = 0;
     let attempted = 0;
     let stopped = false;
-    const maxMessages = 200;
+    const maxMessages = 500;
     let previousBody = '';
     let idlePasses = 0;
+    const maxIdlePasses = 16;
 
-    onProgress('Newest→oldest · using list previews when possible…');
+    onProgress('Opening every bounce message (newest → oldest)…');
 
-    while (matched < maxMessages && attempted < maxMessages + 40 && idlePasses < 8) {
+    while (attempted < maxMessages + 80 && idlePasses < maxIdlePasses) {
       if (shouldStop()) {
         stopped = true;
         onProgress('Stopping…');
         break;
       }
+      if (matched >= maxMessages) break;
 
       const ordered = listBounceRowsNewestFirst(SheetApi);
       const next = ordered.find((item) => item.id && !seenRowIds.has(item.id));
 
       onProgress(
-        `Newest→oldest · ${matched}/${maxMessages} · ${found.size} failed · opened ${openedOk} · visible ${ordered.length}`
+        `Opening ${attempted + (next ? 1 : 0)} · opened ${openedOk} · ${found.size} failed · visible ${ordered.length}`
       );
 
       if (!next) {
@@ -2244,72 +2245,61 @@
       seenRowIds.add(next.id);
       attempted += 1;
       const when = next.dateLabel || 'unknown time';
-      const meta = gmailRowMeta(next.row);
 
-      let emails = excludeOwnMailbox(
-        SheetApi.extractBounceRecipients([meta.snippet, meta.subject, meta.text].filter(Boolean).join('\n'))
-      );
-      let fromSnippet = emails.length > 0;
-
-      if (!fromSnippet) {
-        onProgress(`Opening ${attempted} (${when})…`);
-        const body = await openGmailRow(next.row, previousBody);
-        if (shouldStop()) {
-          stopped = true;
-          onProgress('Stopping…');
-          break;
-        }
-        emails = body ? excludeOwnMailbox(SheetApi.extractBounceRecipients(body)) : [];
-        if (!body || gmailNoMailSelected() || !emails.length) {
-          onProgress(`No failed address (${when}), continuing…`, {
-            emails: [...found].sort(),
-            scanned: matched
-          });
-          await sleep(120);
-          continue;
-        }
-        previousBody = body;
-        openedOk += 1;
-      } else {
-        snippetHits += 1;
+      // Always open — do not skip via list preview.
+      onProgress(`Opening ${attempted} (${when})…`);
+      const body = await openGmailRow(next.row, previousBody);
+      if (shouldStop()) {
+        stopped = true;
+        onProgress('Stopping…');
+        break;
       }
+      let emails = body ? excludeOwnMailbox(SheetApi.extractBounceRecipients(body)) : [];
+      if (!body || gmailNoMailSelected() || !emails.length) {
+        onProgress(`Opened attempt ${attempted} (${when}) — no failed address, continuing…`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
+        await sleep(120);
+        continue;
+      }
+      previousBody = body;
+      openedOk += 1;
 
       idlePasses = 0;
       const bodyKey = emails.join('|');
       if (seenBodies.has(bodyKey)) {
         matched += 1;
-        onProgress(`Skipped duplicate · ${found.size} unique failed addresses`, {
+        onProgress(`Opened ${openedOk} · duplicate address set · ${found.size} unique`, {
           emails: [...found].sort(),
-          scanned: matched
+          scanned: openedOk
         });
-        await sleep(60);
+        await sleep(80);
         continue;
       }
       seenBodies.add(bodyKey);
 
       matched += 1;
       emails.forEach((email) => found.add(email));
-      onProgress(
-        fromSnippet
-          ? `Preview ${matched} (${when}) · ${found.size} failed (no open)`
-          : `Opened ${openedOk} (${when}) · ${found.size} failed`,
-        { emails: [...found].sort(), scanned: matched }
-      );
-      await sleep(fromSnippet ? 40 : 140);
+      onProgress(`Opened ${openedOk} (${when}) · ${found.size} failed addresses`, {
+        emails: [...found].sort(),
+        scanned: openedOk
+      });
+      await sleep(140);
     }
 
     const emails = [...found].sort();
     onProgress(
       stopped
-        ? `Stopped · ${emails.length} address${emails.length === 1 ? '' : 'es'} from ${matched} message${
-            matched === 1 ? '' : 's'
-          } (${snippetHits} preview, ${openedOk} opened).`
-        : `Found ${emails.length} bounced address${emails.length === 1 ? '' : 'es'} in ${matched} message${
-            matched === 1 ? '' : 's'
-          } (${snippetHits} preview, ${openedOk} opened, newest → oldest).`,
-      { emails, scanned: matched }
+        ? `Stopped · ${emails.length} failed address${emails.length === 1 ? '' : 'es'} after opening ${openedOk} bounce message${
+            openedOk === 1 ? '' : 's'
+          } (${attempted} tried).`
+        : `Found ${emails.length} failed address${emails.length === 1 ? '' : 'es'} after opening ${openedOk} bounce message${
+            openedOk === 1 ? '' : 's'
+          } (${attempted} tried, newest → oldest).`,
+      { emails, scanned: openedOk }
     );
-    return { emails, scanned: matched, attempted, opened: openedOk, snippetHits, stopped };
+    return { emails, scanned: openedOk, attempted, opened: openedOk, snippetHits: 0, stopped };
   }
 
   global.CVListGmail = {
