@@ -1919,7 +1919,8 @@
     if (active) {
       pushText(active);
       const text = parts.join('\n').trim();
-      if (/failed permanently|delivering your message to/i.test(text)) return text;
+      if (/failed permanently|temporary problem delivering|delivering your message to|could not be delivered/i.test(text))
+        return text;
     }
 
     for (const el of document.querySelectorAll(
@@ -2012,7 +2013,9 @@
     if (body.length < 40) return false;
     if (previousBody && body === previousBody) return false;
     // Must contain the failed-address section, not just any loaded chrome.
-    return /failed permanently\s*:|delivering your message to/i.test(body);
+    return /failed permanently\s*:|temporary problem delivering your message to|delivering your message to|could not be delivered to|wasn'?t delivered to|was not delivered to|unable to deliver/i.test(
+      body
+    );
   }
 
   function gmailRowOpenTarget(row) {

@@ -401,8 +401,19 @@
     return match ? normalizeBounceCapture(match[0]) : '';
   }
 
+  // Phrases that introduce the failed/delayed recipient (not the mailbox To:).
+  const BOUNCE_TARGET_LINE_RES = [
+    /failed permanently\s*:/i,
+    /temporary problem delivering your message to/i,
+    /delivering your message to/i,
+    /could not be delivered to/i,
+    /wasn'?t delivered to/i,
+    /was not delivered to/i,
+    /unable to deliver(?: your message)? to/i
+  ];
+
   function extractBounceRecipients(text) {
-    // Only the *failed* address (after failed permanently / delivering your message to).
+    // Only the *failed/delayed* address after DSN target phrases.
     // Never treat the DSN To:/mailbox recipient as a bounce hit.
     const raw = String(text || '')
       .replace(/\u00a0/g, ' ')
@@ -413,35 +424,37 @@
       if (email) found.add(email);
     };
 
-    // Line-oriented parse: most reliable for Gmail's Failure/Delay layout.
     const lines = raw.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      if (/failed permanently\s*:/i.test(line)) {
-        const after = line.split(/failed permanently\s*:/i)[1] || '';
+      for (const re of BOUNCE_TARGET_LINE_RES) {
+        if (!re.test(line)) continue;
+        // Reset lastIndex for /g-less patterns; clone via match split.
+        const after = line.split(re)[1] || '';
         let email = firstEmailIn(after);
         for (let j = 1; !email && j <= 6; j += 1) {
-          email = firstEmailIn(lines[i + j] || '');
+          const nextLine = lines[i + j] || '';
+          // Stop if we hit another header-looking line without an address.
+          if (/^(technical details|remote server|reporting-mta|arrival-date|final-recipient|original-recipient)\b/i.test(nextLine.trim()) && !firstEmailIn(nextLine)) {
+            break;
+          }
+          email = firstEmailIn(nextLine);
         }
         if (email) add(email);
-        continue;
-      }
-      if (/delivering your message to/i.test(line)) {
-        const after = line.split(/delivering your message to/i)[1] || '';
-        let email = firstEmailIn(after);
-        for (let j = 1; !email && j <= 4; j += 1) {
-          email = firstEmailIn(lines[i + j] || '');
-        }
-        if (email) add(email);
+        break;
       }
     }
     if (found.size) return [...found].sort();
 
-    // Same-line / compact HTML (newlines flattened to spaces).
     const compact = [
       /Delivery to the following recipient failed permanently:\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
       /failed permanently:\s*<?([^\s<>]+@[^\s<>]+)>?/gi,
-      /delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi
+      /temporary problem delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /delivering your message to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /could not be delivered to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /wasn'?t delivered to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /was not delivered to\s+<?([^\s<>]+@[^\s<>]+)>?/gi,
+      /Delivery incomplete[\s\S]{0,120}?to\s+<?([^\s<>]+@[^\s<>]+)>?/gi
     ];
     let match;
     for (const re of compact) {
@@ -449,7 +462,6 @@
     }
     if (found.size) return [...found].sort();
 
-    // RFC DSN headers only (still the failed recipient, not To:).
     const headers = [
       /Final-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
       /Original-Recipient:\s*(?:rfc822;)\s*([^\s<>]+@[^\s<>]+)/gi,
@@ -465,7 +477,7 @@
   function isBounceMessageMeta({ from = '', subject = '', snippet = '' } = {}) {
     const blob = `${from} ${subject} ${snippet}`.toLowerCase();
     return (
-      /mail delivery subsystem|mailer-daemon|postmaster|delivery status notification|undeliverable|returned mail|failure notice|delivery failure|delivery has failed|mail delivery failed/.test(
+      /mail delivery subsystem|mailer-daemon|postmaster|delivery status notification|delivery incomplete|undeliverable|returned mail|failure notice|delivery failure|delivery has failed|mail delivery failed|temporary problem delivering|could not be delivered/.test(
         blob
       ) || /mailer-daemon@|postmaster@/.test(blob)
     );

@@ -1316,14 +1316,15 @@
       row.getAttribute('data-id') ||
       row.getAttribute('data-message-id') ||
       row.getAttribute('id') ||
-      row.querySelector('[data-zid], [data-id], [data-message-id]')?.getAttribute('data-zid') ||
-      row.querySelector('[data-zid], [data-id], [data-message-id]')?.getAttribute('data-id') ||
       '';
-    const text = (row.innerText || '').replace(/\s+/g, ' ').trim();
-    // Include preview text so identical list chrome / shared zids don't collapse rows.
-    if (attr) return `id:${attr}|${text.slice(0, 120)}`;
-    return `row:${text.slice(0, 280)}`;
+    // Full row text (incl. time) so near-identical DSN previews stay unique.
+    const text = (row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (attr && !/^(message|row|item|listitem)$/i.test(attr)) return `id:${attr}|${text}`;
+    return `row:${text}`;
   }
+
+  const DSN_BODY_RE =
+    /failed permanently\s*:|temporary problem delivering your message to|delivering your message to|could not be delivered to|wasn'?t delivered to|was not delivered to|unable to deliver/i;
 
   function privateRowMeta(row) {
     const text = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
@@ -1396,9 +1397,7 @@
       }
     }
 
-    const withPhrase = candidates.filter((t) =>
-      /failed permanently\s*:|delivering your message to/i.test(t)
-    );
+    const withPhrase = candidates.filter((t) => DSN_BODY_RE.test(t));
     // Prefer the smallest block that still looks like one DSN (longest parents
     // often include many messages and inflate the bounce list).
     if (withPhrase.length) {
@@ -1418,7 +1417,7 @@
         if (el.ownerDocument === document && !visible(el)) continue;
         const text = textFromNode(el);
         if (text.length < 40 || text.length > 12000) continue;
-        if (!/failed permanently\s*:|delivering your message to/i.test(text)) continue;
+        if (!DSN_BODY_RE.test(text)) continue;
         if (!best || text.length < best.length) best = text;
       }
     }
@@ -1446,7 +1445,7 @@
         const ready = await waitFor(() => {
           const body = privateOpenMessageBody();
           if (body.length < 40) return false;
-          if (!/failed permanently\s*:|delivering your message to/i.test(body)) return false;
+          if (!DSN_BODY_RE.test(body)) return false;
           if (previousBody && body === previousBody) return false;
           return true;
         }, {
@@ -1510,10 +1509,27 @@
     if (!scroller) return false;
     const beforeTop = scroller.scrollTop;
     const beforeHeight = scroller.scrollHeight;
-    const step = Math.max(400, Math.floor(scroller.clientHeight * 0.85));
+    const step = Math.max(480, Math.floor(scroller.clientHeight * 0.9));
     scroller.scrollTop = Math.min(scroller.scrollTop + step, scroller.scrollHeight);
-    await sleep(380);
+    await sleep(420);
+    // Also nudge with keyboard — SpaceMail often virtualizes on key scroll.
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'PageDown', code: 'PageDown', keyCode: 34, which: 34, bubbles: true })
+    );
+    await sleep(200);
     return scroller.scrollTop !== beforeTop || scroller.scrollHeight !== beforeHeight;
+  }
+
+  function pressListKey(key, keyCode) {
+    const target = document.activeElement || document.body;
+    for (const type of ['keydown', 'keyup']) {
+      target.dispatchEvent(
+        new KeyboardEvent(type, { key, code: key, keyCode, which: keyCode, bubbles: true, cancelable: true })
+      );
+      document.dispatchEvent(
+        new KeyboardEvent(type, { key, code: key, keyCode, which: keyCode, bubbles: true, cancelable: true })
+      );
+    }
   }
 
   async function scanBounces(onProgress = () => {}, shouldStop = () => false) {
@@ -1524,11 +1540,20 @@
     await waitUntilReady(onProgress);
     if (shouldStop()) return { emails: [], scanned: 0, attempted: 0, stopped: true };
 
-    onProgress('Searching bounce / Delivery Status messages only (not the whole inbox)…');
-    const searchHits = await searchPrivateBounces(SheetApi, onProgress, shouldStop);
-    if (shouldStop()) return { emails: [], scanned: 0, attempted: 0, stopped: true };
-    if (!searchHits) {
-      onProgress('No bounce rows from search. Scanning bounce-looking rows in the current folder only…');
+    // If this folder already shows many DSNs, do NOT search — PE search often
+    // returns a short page and hides the rest of the folder.
+    const alreadyVisible = privateBounceRowCount(SheetApi);
+    if (alreadyVisible >= 8) {
+      onProgress(
+        `Current folder already has ${alreadyVisible}+ bounce rows · scanning here (skipping search)…`
+      );
+    } else {
+      onProgress('Searching bounce / Delivery Status messages only…');
+      const searchHits = await searchPrivateBounces(SheetApi, onProgress, shouldStop);
+      if (shouldStop()) return { emails: [], scanned: 0, attempted: 0, stopped: true };
+      if (!searchHits) {
+        onProgress('No bounce rows from search. Scanning bounce-looking rows in the current folder…');
+      }
     }
 
     const found = new Set();
@@ -1538,10 +1563,10 @@
     let openedOk = 0;
     let snippetHits = 0;
     let stopped = false;
-    const maxMessages = 500;
+    const maxMessages = 800;
     let previousBody = '';
     let idlePasses = 0;
-    const maxIdlePasses = 14;
+    const maxIdlePasses = 24;
 
     const scroller0 = privateListScroller();
     if (scroller0) {
@@ -1549,30 +1574,41 @@
       await sleep(280);
     }
 
-    onProgress('Scanning bounce messages only · preview first, open when needed…');
+    onProgress('Walking bounce messages · preview first, open when needed…');
 
-    while (matched < maxMessages && attempted < maxMessages + 80 && idlePasses < maxIdlePasses) {
+    while (matched < maxMessages && attempted < maxMessages + 120 && idlePasses < maxIdlePasses) {
       if (shouldStop()) {
         stopped = true;
         onProgress('Stopping…');
         break;
       }
 
-      // Never fall back to non-DSN inbox rows — only bounce-looking messages.
       const rows = privateMessageRows().filter((row) => SheetApi.isBounceMessageMeta(privateRowMeta(row)));
+      // Prefer top-to-bottom order by screen position.
+      rows.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+
       const next = rows.find((row) => {
         const id = privateRowStableId(row);
         return id && !seenRowIds.has(id);
       });
 
       onProgress(
-        `Bounce msgs ${matched}/${maxMessages} · ${found.size} failed addresses · opened ${openedOk} · visible ${rows.length}`,
+        `Bounce ${matched} matched · ${attempted} tried · ${found.size} failed addresses · visible ${rows.length}`,
         { emails: [...found].sort(), scanned: matched }
       );
 
       if (!next) {
         idlePasses += 1;
+        // Scroll list + PageDown so virtualized rows load.
+        const last = rows[rows.length - 1];
+        if (last) {
+          last.scrollIntoView({ block: 'end', inline: 'nearest' });
+          await sleep(200);
+        }
         const moved = await scrollPrivateBounceList();
+        pressListKey('ArrowDown', 40);
+        await sleep(250);
+
         const afterRows = privateMessageRows().filter((row) =>
           SheetApi.isBounceMessageMeta(privateRowMeta(row))
         );
@@ -1582,10 +1618,10 @@
         });
         if (moved || hasUnseen) idlePasses = 0;
         else {
-          onProgress(
-            `Loading more bounce rows… (${idlePasses}/${maxIdlePasses} idle)`,
-            { emails: [...found].sort(), scanned: matched }
-          );
+          onProgress(`Loading more bounce rows… (${idlePasses}/${maxIdlePasses} idle · seen ${seenRowIds.size})`, {
+            emails: [...found].sort(),
+            scanned: matched
+          });
         }
         continue;
       }
@@ -1621,12 +1657,13 @@
       }
 
       if (!extracted.length) {
-        // Open/parse miss — keep going; do not treat as end of mailbox.
         onProgress(`No failed address in bounce message ${attempted}, continuing…`, {
           emails: [...found].sort(),
           scanned: matched
         });
-        await sleep(60);
+        // Advance selection so the next virtualized row can appear.
+        pressListKey('ArrowDown', 40);
+        await sleep(120);
         continue;
       }
 
@@ -1639,7 +1676,8 @@
           : `Bounce ${matched} opened · ${found.size} failed addresses`,
         { emails: [...found].sort(), scanned: matched }
       );
-      await sleep(fromSnippet ? 30 : 90);
+      pressListKey('ArrowDown', 40);
+      await sleep(fromSnippet ? 40 : 100);
     }
 
     const emails = [...found].sort();
@@ -1647,10 +1685,10 @@
       stopped
         ? `Stopped · ${emails.length} failed address${emails.length === 1 ? '' : 'es'} from ${matched} bounce message${
             matched === 1 ? '' : 's'
-          } (${snippetHits} preview, ${openedOk} opened).`
+          } (${snippetHits} preview, ${openedOk} opened, ${attempted} tried).`
         : `Found ${emails.length} failed address${emails.length === 1 ? '' : 'es'} from ${matched} bounce message${
             matched === 1 ? '' : 's'
-          } (${snippetHits} preview, ${openedOk} opened — not the whole inbox).`,
+          } (${snippetHits} preview, ${openedOk} opened, ${attempted} tried).`,
       { emails, scanned: matched }
     );
     return { emails, scanned: matched, attempted, opened: openedOk, snippetHits, stopped };
