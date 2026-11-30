@@ -975,13 +975,24 @@ button.wide {
   color: var(--faint);
 }
 
+.tpl-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+
 .tpl-card .kind {
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 9px;
   font-weight: 800;
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--copper);
-  margin-bottom: 6px;
+  margin: 0;
 }
 
 .tpl-card pre {
@@ -993,7 +1004,35 @@ button.wide {
   color: var(--ivory);
 }
 
-.tpl-actions,
+.tpl-card.is-editing {
+  border-color: rgba(37, 99, 235, 0.45);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.12);
+}
+
+.tpl-form.is-editing {
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  border-radius: 12px;
+  padding: 10px;
+  margin-bottom: 12px;
+  background: rgba(37, 99, 235, 0.04);
+}
+
+.tpl-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  justify-content: flex-end;
+}
+
+.tpl-actions .secondary,
+.tpl-actions .ghost {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 10px;
+}
+
 .sch-actions {
   display: flex;
   gap: 6px;

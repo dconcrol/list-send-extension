@@ -973,8 +973,8 @@
           ${statsHtml()}
           ${gmailChipHtml()}
         </div>
-        <div class="scroll">
-          <form id="tplForm">
+        <div class="scroll" id="tplScroll">
+          <form id="tplForm" class="${editing ? 'tpl-form is-editing' : 'tpl-form'}">
             <div class="field">
               <label>Kind</label>
               <select id="tplKind">
@@ -984,7 +984,7 @@
             </div>
             <div class="field">
               <label>${editing ? 'Edit template' : 'New template'}</label>
-              <textarea id="tplContent" placeholder="Subject or body. Use {Hello | Hi} for a random choice.">${esc(
+              <textarea id="tplContent" rows="${editing?.kind === 'content' ? 8 : 3}" placeholder="Subject or body. Use {Hello | Hi} for a random choice.">${esc(
                 editing?.content || ''
               )}</textarea>
             </div>
@@ -1015,30 +1015,47 @@
     });
     root.querySelectorAll('[data-edit-tpl]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.editingTpl = state.templates.find((t) => t.id === btn.dataset.editTpl) || null;
+        const id = String(btn.dataset.editTpl || '');
+        state.editingTpl = state.templates.find((t) => String(t.id) === id) || null;
         render();
       });
     });
     root.querySelectorAll('[data-del-tpl]').forEach((btn) => {
       btn.addEventListener('click', () => void deleteTemplate(btn.dataset.delTpl));
     });
+
+    if (editing) {
+      const form = root.getElementById('tplForm');
+      const ta = root.getElementById('tplContent');
+      form?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      ta?.focus();
+      try {
+        const len = ta?.value?.length || 0;
+        ta?.setSelectionRange(len, len);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   function renderTplList(list, kind) {
     if (!list.length) {
       return `<div class="empty"><p>No ${kind} templates yet.</p></div>`;
     }
+    const kindLabel = kind === 'title' ? 'Title' : 'Content template';
     return `<div class="cards">${list
       .map(
         (t) => `
-        <article class="tpl-card">
-          <div class="kind">${esc(t.kind)}</div>
-          <pre>${esc(t.content)}</pre>
-          <div class="tpl-actions">
-            <button type="button" class="secondary" data-copy-tpl="${esc(t.id)}">Copy</button>
-            <button type="button" class="secondary" data-edit-tpl="${esc(t.id)}">Edit</button>
-            <button type="button" class="ghost" data-del-tpl="${esc(t.id)}">Delete</button>
+        <article class="tpl-card${state.editingTpl && String(state.editingTpl.id) === String(t.id) ? ' is-editing' : ''}">
+          <div class="tpl-card-head">
+            <div class="kind">${esc(kindLabel)}</div>
+            <div class="tpl-actions">
+              <button type="button" class="secondary" data-copy-tpl="${esc(String(t.id))}">Copy</button>
+              <button type="button" class="secondary" data-edit-tpl="${esc(String(t.id))}">Edit</button>
+              <button type="button" class="ghost" data-del-tpl="${esc(String(t.id))}">Delete</button>
+            </div>
           </div>
+          <pre>${esc(t.content)}</pre>
         </article>`
       )
       .join('')}</div>`;
@@ -1070,13 +1087,14 @@
     const kind = root.getElementById('tplKind')?.value;
     const content = root.getElementById('tplContent')?.value || '';
     const btn = root.getElementById('tplSave');
+    const editingId = state.editingTpl ? String(state.editingTpl.id) : null;
     if (btn) {
       btn.disabled = true;
       btn.textContent = 'Saving…';
     }
     try {
       const data = await Api().saveTemplate({
-        id: state.editingTpl?.id || null,
+        id: editingId,
         kind,
         content
       });
@@ -1088,16 +1106,16 @@
       toast('err', 'Save failed', err.message);
       if (btn) {
         btn.disabled = false;
-        btn.textContent = state.editingTpl ? 'Save changes' : 'Create template';
+        btn.textContent = editingId ? 'Save changes' : 'Create template';
       }
     }
   }
 
   async function deleteTemplate(id) {
     try {
-      const data = await Api().deleteTemplate(id);
+      const data = await Api().deleteTemplate(String(id || ''));
       state.templates = data.templates || [];
-      if (state.editingTpl?.id === id) state.editingTpl = null;
+      if (state.editingTpl && String(state.editingTpl.id) === String(id)) state.editingTpl = null;
       toast('ok', 'Template deleted');
       render();
     } catch (err) {
