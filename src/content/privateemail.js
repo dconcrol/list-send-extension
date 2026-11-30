@@ -1311,16 +1311,42 @@
 
   function privateRowStableId(row) {
     if (!row) return '';
-    const attr =
-      row.getAttribute('data-zid') ||
-      row.getAttribute('data-id') ||
+    const msgId =
       row.getAttribute('data-message-id') ||
-      row.getAttribute('id') ||
+      row.getAttribute('data-id') ||
+      row.querySelector('[data-message-id]')?.getAttribute('data-message-id') ||
       '';
-    // Full row text (incl. time) so near-identical DSN previews stay unique.
-    const text = (row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500);
-    if (attr && !/^(message|row|item|listitem)$/i.test(attr)) return `id:${attr}|${text}`;
-    return `row:${text}`;
+    if (msgId) return `msg:${msgId}`;
+
+    const text = (row.innerText || '').replace(/\s+/g, ' ').trim();
+    // Prefer time + a short subject fingerprint — avoid full volatile text that
+    // re-renders and makes the last row look "new" forever.
+    const time =
+      (text.match(/\b(?:[01]?\d|2[0-3]):[0-5]\d\s*(?:AM|PM)?\b/i) ||
+        text.match(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\b/i) ||
+        [''])[0] || '';
+    const core = text.replace(/\s+/g, ' ').slice(0, 160);
+    const zid = row.getAttribute('data-zid') || '';
+    if (zid && !/^(message|row|item|listitem)$/i.test(zid)) return `zid:${zid}|${time}|${core}`;
+    return `row:${time}|${core}`;
+  }
+
+  function privateBodyFingerprint(body) {
+    const text = String(body || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 400);
+    if (!text) return '';
+    const SheetApi = Sheet();
+    const emails = SheetApi ? SheetApi.extractBounceRecipients(text) : [];
+    if (emails.length) return `em:${emails.join(',')}`;
+    return `bd:${text.slice(0, 220)}`;
+  }
+
+  function privateListAtBottom() {
+    const scroller = privateListScroller();
+    if (!scroller) return false;
+    return scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 24;
   }
 
   const DSN_BODY_RE =
@@ -1618,14 +1644,18 @@
 
     const found = new Set();
     const seenRowIds = new Set();
+    const seenBodies = new Set();
     let attempted = 0;
     let matched = 0;
     let openedOk = 0;
     let stopped = false;
+    let finished = false;
     const maxMessages = 800;
     let previousBody = '';
     let idlePasses = 0;
-    const maxIdlePasses = 24;
+    let sameBodyStreak = 0;
+    const maxIdlePasses = 8;
+    const maxSameBodyStreak = 3;
 
     const scroller0 = privateListScroller();
     if (scroller0) {
@@ -1658,14 +1688,16 @@
 
       if (!next) {
         idlePasses += 1;
-        const last = rows[rows.length - 1];
-        if (last) {
-          last.scrollIntoView({ block: 'end', inline: 'nearest' });
-          await sleep(200);
+        const atBottom = privateListAtBottom();
+        if (!atBottom) {
+          const last = rows[rows.length - 1];
+          if (last) {
+            last.scrollIntoView({ block: 'end', inline: 'nearest' });
+            await sleep(200);
+          }
+          await scrollPrivateBounceList();
+          await sleep(280);
         }
-        const moved = await scrollPrivateBounceList();
-        pressListKey('ArrowDown', 40);
-        await sleep(250);
 
         const afterRows = privateMessageRows().filter((row) =>
           SheetApi.isBounceMessageMeta(privateRowMeta(row))
@@ -1674,13 +1706,26 @@
           const id = privateRowStableId(row);
           return id && !seenRowIds.has(id);
         });
-        if (moved || hasUnseen) idlePasses = 0;
-        else {
-          onProgress(`Loading more bounce rows… (${idlePasses}/${maxIdlePasses} idle · examined ${openedOk})`, {
+
+        // Only new unseen rows reset idle — not tiny scroll jitter at the end.
+        if (hasUnseen) {
+          idlePasses = 0;
+          continue;
+        }
+
+        if (atBottom || privateListAtBottom() || idlePasses >= 3) {
+          finished = true;
+          onProgress(`End of bounce list · examined ${openedOk} message${openedOk === 1 ? '' : 's'}.`, {
             emails: [...found].sort(),
             scanned: openedOk
           });
+          break;
         }
+
+        onProgress(`Loading more bounce rows… (${idlePasses}/${maxIdlePasses})`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
         continue;
       }
 
@@ -1701,10 +1746,49 @@
         break;
       }
 
+      const fp = privateBodyFingerprint(body);
+      if (fp && seenBodies.has(fp)) {
+        sameBodyStreak += 1;
+        onProgress(`#${attempted}: already examined this message. Skipping…`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
+        if (sameBodyStreak >= maxSameBodyStreak && privateListAtBottom()) {
+          finished = true;
+          onProgress('Reached the last bounce message — scan complete.', {
+            emails: [...found].sort(),
+            scanned: openedOk
+          });
+          break;
+        }
+        await sleep(200);
+        continue;
+      }
+
+      if (previousBody && body && body === previousBody) {
+        sameBodyStreak += 1;
+        onProgress(`#${attempted}: still on previous message body. Skipping…`, {
+          emails: [...found].sort(),
+          scanned: openedOk
+        });
+        if (sameBodyStreak >= maxSameBodyStreak) {
+          finished = true;
+          onProgress('Stuck on the final message — ending scan.', {
+            emails: [...found].sort(),
+            scanned: openedOk
+          });
+          break;
+        }
+        await sleep(200);
+        continue;
+      }
+
+      sameBodyStreak = 0;
       const extracted = body ? SheetApi.extractBounceRecipients(body) : [];
       if (body && DSN_BODY_RE.test(body)) {
         openedOk += 1;
         previousBody = body;
+        if (fp) seenBodies.add(fp);
       }
 
       if (!extracted.length) {
@@ -1712,9 +1796,7 @@
           emails: [...found].sort(),
           scanned: openedOk
         });
-        await sleep(350);
-        pressListKey('ArrowDown', 40);
-        await sleep(200);
+        await sleep(300);
         continue;
       }
 
@@ -1725,9 +1807,7 @@
         emails: [...found].sort(),
         scanned: openedOk
       });
-      await sleep(450);
-      pressListKey('ArrowDown', 40);
-      await sleep(250);
+      await sleep(400);
     }
 
     const emails = [...found].sort();
@@ -1738,10 +1818,10 @@
           } (${attempted} tried).`
         : `Found ${emails.length} failed address${emails.length === 1 ? '' : 'es'} after opening ${openedOk} bounce message${
             openedOk === 1 ? '' : 's'
-          } (${attempted} tried).`,
+          }${finished ? ' · end of list' : ''} (${attempted} tried).`,
       { emails, scanned: openedOk }
     );
-    return { emails, scanned: openedOk, attempted, opened: openedOk, snippetHits: 0, stopped };
+    return { emails, scanned: openedOk, attempted, opened: openedOk, snippetHits: 0, stopped, finished };
   }
 
   const api = {
