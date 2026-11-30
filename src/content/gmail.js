@@ -1930,7 +1930,8 @@
     }
 
     let text = parts.join('\n').trim();
-    if (/failed permanently|delivering your message to/i.test(text)) return text;
+    if (/failed permanently|temporary problem delivering|delivering your message to|could not be delivered/i.test(text))
+      return text;
 
     // Fallback: broader message region, but drop header-looking To:/Cc: lines.
     pushText(document.querySelector('.ii.gt'));
