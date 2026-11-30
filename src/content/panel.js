@@ -1133,7 +1133,7 @@
           ${gmailChipHtml()}
         </div>
         <div class="scroll">
-          <p class="hint">Scan delivery-failure messages in this inbox for failed recipient addresses, then export them.</p>
+          <p class="hint">Scans Delivery Status / bounce messages only (not every inbox email) for failed recipient addresses, then export them.</p>
           <div class="toolbar">
             <button type="button" class="${loading ? 'secondary stop-btn' : 'primary'}" id="scanBouncesBtn" ${
               loading && state.bouncesStopRequested ? 'disabled' : ''
@@ -1155,9 +1155,13 @@
             state.bouncesStatus
               ? `<p class="status-line">${esc(state.bouncesStatus)}</p>`
               : emails.length
-                ? `<p class="status-line">${emails.length} bounced address${
+                ? `<p class="status-line">${emails.length} failed address${
                     emails.length === 1 ? '' : 'es'
-                  }${state.bouncesScanned ? ` from ${state.bouncesScanned} message${state.bouncesScanned === 1 ? '' : 's'}` : ''}.</p>`
+                  }${
+                    state.bouncesScanned
+                      ? ` from ${state.bouncesScanned} bounce message${state.bouncesScanned === 1 ? '' : 's'}`
+                      : ''
+                  }.</p>`
                 : ''
           }
           ${state.bouncesError ? `<p class="error">${esc(state.bouncesError)}</p>` : ''}
@@ -1301,12 +1305,12 @@
             } opened)`
           : '';
       state.bouncesStatus = stopped
-        ? `Stopped · ${state.bounces.length} address${state.bounces.length === 1 ? '' : 'es'} from ${
+        ? `Stopped · ${state.bounces.length} failed address${state.bounces.length === 1 ? '' : 'es'} from ${
             state.bouncesScanned
-          } message${state.bouncesScanned === 1 ? '' : 's'}${detail}.`
-        : `Found ${state.bounces.length} bounced address${state.bounces.length === 1 ? '' : 'es'} in ${
+          } bounce message${state.bouncesScanned === 1 ? '' : 's'}${detail}.`
+        : `Found ${state.bounces.length} failed address${state.bounces.length === 1 ? '' : 'es'} from ${
             state.bouncesScanned
-          } message${state.bouncesScanned === 1 ? '' : 's'}${detail}.`;
+          } bounce message${state.bouncesScanned === 1 ? '' : 's'}${detail} — not the whole inbox.`;
       await persistBounces();
       if (stopped) {
         toast(
