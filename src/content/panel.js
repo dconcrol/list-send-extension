@@ -72,16 +72,6 @@
       ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])
     );
 
-  function ensureFonts() {
-    if (document.getElementById('cvlist-fonts')) return;
-    const link = document.createElement('link');
-    link.id = 'cvlist-fonts';
-    link.rel = 'stylesheet';
-    link.href =
-      'https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Manrope:wght@400;500;600;700&display=swap';
-    (document.head || document.documentElement).appendChild(link);
-  }
-
   const host = document.createElement('div');
   host.id = HOST_ID;
   host.style.cssText = 'position:fixed;inset:0 0 0 auto;width:0;height:0;z-index:2147483645;';
@@ -111,11 +101,6 @@
 
   root.innerHTML = `
     <div class="app" id="shell">
-      <div class="atmosphere" aria-hidden="true">
-        <span class="orb orb-a"></span>
-        <span class="orb orb-b"></span>
-        <span class="grain"></span>
-      </div>
       <div class="hdr">
         <div class="brand">
           <div class="mark">${LOGO}</div>
@@ -1721,7 +1706,6 @@
   });
 
   function mount() {
-    ensureFonts();
     injectHostStyle();
     if (!document.getElementById(HOST_ID)) {
       (document.documentElement || document.body).appendChild(host);
@@ -1730,7 +1714,6 @@
   }
 
   async function bootstrap() {
-    ensureFonts();
     try {
       await loadState();
     } catch (err) {
