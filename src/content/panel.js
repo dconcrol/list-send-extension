@@ -36,6 +36,7 @@
     page: 'main',
     accounts: [],
     templates: [],
+    tplMode: 'order',
     schedule: [],
     stats: { total: 0, sent: 0, verified: 0 },
     query: '',
@@ -980,9 +981,23 @@
               ${editing ? '<button type="button" class="secondary" id="tplCancel">Cancel</button>' : ''}
             </div>
           </form>
-          <h3 class="section-label">Title templates (${titles.length})</h3>
+          <div class="tpl-rotation">
+            <div class="tpl-rotation-copy">
+              <span class="tpl-rotation-title">Automatic selection</span>
+              <span class="tpl-rotation-hint">${
+                state.tplMode === 'random'
+                  ? 'Each email uses a random active template.'
+                  : 'Each email uses the next active template automatically.'
+              }</span>
+            </div>
+            <select id="tplRotation" aria-label="Template rotation">
+              <option value="order" ${state.tplMode === 'random' ? '' : 'selected'}>In order</option>
+              <option value="random" ${state.tplMode === 'random' ? 'selected' : ''}>Random</option>
+            </select>
+          </div>
+          <h3 class="section-label">Title templates (${activeCountLabel(titles)})</h3>
           ${renderTplList(titles, 'title')}
-          <h3 class="section-label">Content templates (${contents.length})</h3>
+          <h3 class="section-label">Content templates (${activeCountLabel(contents)})</h3>
           ${renderTplList(contents, 'content')}
         </div>
       </div>`;
@@ -995,14 +1010,23 @@
       state.editingTpl = null;
       render();
     });
+    root.getElementById('tplRotation')?.addEventListener('change', (event) => {
+      void setTemplateRotation(event.target.value);
+    });
 
     // Event delegation — survives re-renders and always hits Copy/Edit/Delete.
     const scroll = root.getElementById('tplScroll');
     scroll?.addEventListener('click', (event) => {
-      const btn = event.target?.closest?.('[data-copy-tpl], [data-edit-tpl], [data-del-tpl]');
+      const btn = event.target?.closest?.(
+        '[data-toggle-tpl], [data-copy-tpl], [data-edit-tpl], [data-del-tpl]'
+      );
       if (!btn || !scroll.contains(btn)) return;
       event.preventDefault();
       event.stopPropagation();
+      if (btn.hasAttribute('data-toggle-tpl')) {
+        void toggleTemplate(btn.getAttribute('data-toggle-tpl'), btn.getAttribute('aria-checked') !== 'true');
+        return;
+      }
       if (btn.hasAttribute('data-copy-tpl')) {
         void copyTemplate(btn.getAttribute('data-copy-tpl'));
         return;
@@ -1049,13 +1073,19 @@
     if (!list.length) {
       return `<div class="empty"><p>No ${kind} templates yet.</p></div>`;
     }
-    const kindLabel = kind === 'title' ? 'Title' : 'Content templates';
     return `<div class="cards">${list
-      .map(
-        (t) => `
-        <article class="tpl-card${state.editingTpl && String(state.editingTpl.id) === String(t.id) ? ' is-editing' : ''}">
+      .map((t) => {
+        const on = t.enabled !== false;
+        const editingCls =
+          state.editingTpl && String(state.editingTpl.id) === String(t.id) ? ' is-editing' : '';
+        return `
+        <article class="tpl-card${editingCls}${on ? '' : ' is-off'}">
           <div class="tpl-card-head">
-            <div class="kind">${esc(kindLabel)}</div>
+            <button type="button" class="tpl-switch" role="switch" aria-checked="${on}"
+              data-toggle-tpl="${esc(String(t.id))}" title="${on ? 'Used when sending. Click to turn off.' : 'Not used when sending. Click to turn on.'}">
+              <span class="tpl-switch-track"><span class="tpl-switch-thumb"></span></span>
+              <span class="tpl-switch-label">${on ? 'Active' : 'Off'}</span>
+            </button>
             <div class="tpl-actions" role="group" aria-label="Template actions">
               <button type="button" class="secondary tpl-btn" data-copy-tpl="${esc(String(t.id))}">Copy</button>
               <button type="button" class="secondary tpl-btn" data-edit-tpl="${esc(String(t.id))}">Edit</button>
@@ -1063,9 +1093,34 @@
             </div>
           </div>
           <pre>${esc(t.content)}</pre>
-        </article>`
-      )
+        </article>`;
+      })
       .join('')}</div>`;
+  }
+
+  function activeCountLabel(list) {
+    const active = list.filter((t) => t.enabled !== false).length;
+    return active === list.length ? String(list.length) : `${active} of ${list.length} active`;
+  }
+
+  async function toggleTemplate(id, enabled) {
+    try {
+      const data = await Api().setTemplateEnabled(String(id || ''), enabled);
+      state.templates = data.templates || [];
+      render();
+    } catch (err) {
+      toast('err', 'Update failed', err.message);
+    }
+  }
+
+  async function setTemplateRotation(mode) {
+    try {
+      const data = await Api().setTemplateRotation(mode);
+      state.tplMode = data.tplRotation?.mode || 'order';
+      render();
+    } catch (err) {
+      toast('err', 'Update failed', err.message);
+    }
   }
 
   async function copyTemplate(id) {
@@ -1572,6 +1627,7 @@
     const data = await Api().getState();
     state.accounts = data.accounts || [];
     state.templates = data.templates || [];
+    state.tplMode = data.tplRotation?.mode === 'random' ? 'random' : 'order';
     state.schedule = data.schedule || [];
     state.stats = data.stats || statsFrom(state.accounts);
     const ids = new Set(state.accounts.map((acc) => acc.id));
@@ -1629,7 +1685,17 @@
     if (changes['cvlist.schedule']) {
       state.schedule = changes['cvlist.schedule'].newValue || [];
     }
+    let modeChanged = false;
+    if (changes['cvlist.tplRotation']) {
+      const mode = changes['cvlist.tplRotation'].newValue?.mode === 'random' ? 'random' : 'order';
+      modeChanged = mode !== state.tplMode;
+      state.tplMode = mode;
+    }
     if (state.busy) return;
+    if (modeChanged && state.page === 'templates') {
+      render();
+      return;
+    }
     const accountChange = changes['cvlist.accounts'];
     if (state.page === 'main' && accountChange && body.querySelector('.mail-row')) {
       const oldLen = (accountChange.oldValue || []).length;

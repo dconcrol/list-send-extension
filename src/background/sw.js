@@ -8,8 +8,11 @@ const CONTENT_MAX = 8000;
 const STORAGE = {
   accounts: 'cvlist.accounts',
   templates: 'cvlist.templates',
-  schedule: 'cvlist.schedule'
+  schedule: 'cvlist.schedule',
+  tplRotation: 'cvlist.tplRotation'
 };
+
+const ROTATION_MODES = ['order', 'random'];
 
 let storeLock = Promise.resolve();
 
@@ -75,14 +78,33 @@ function pick(list) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
+function normalizeRotation(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const index = (v) => Math.max(0, Math.floor(Number(v) || 0));
+  return {
+    mode: ROTATION_MODES.includes(r.mode) ? r.mode : 'order',
+    title: index(r.title),
+    content: index(r.content)
+  };
+}
+
+function activeTemplates(templates, kind) {
+  return templates.filter((t) => t.kind === kind && t.enabled !== false);
+}
+
 function takeEligibleBatch(state, count, accountIds) {
-  const titles = state.templates.filter((t) => t.kind === 'title');
-  const contents = state.templates.filter((t) => t.kind === 'content');
+  const kindCount = (kind) => state.templates.filter((t) => t.kind === kind).length;
+  const titles = activeTemplates(state.templates, 'title');
+  const contents = activeTemplates(state.templates, 'content');
   if (!titles.length) {
-    throw Object.assign(new Error('Create a title template first.'), { status: 400 });
+    const msg = kindCount('title') ? 'Turn on at least one title template.' : 'Create a title template first.';
+    throw Object.assign(new Error(msg), { status: 400 });
   }
   if (!contents.length) {
-    throw Object.assign(new Error('Create a content template first.'), { status: 400 });
+    const msg = kindCount('content')
+      ? 'Turn on at least one content template.'
+      : 'Create a content template first.';
+    throw Object.assign(new Error(msg), { status: 400 });
   }
   let eligible = state.accounts.filter(
     (a) => (a.verifyStatus === 'valid' || a.verifyStatus === 'unknown') && !a.sent
@@ -100,12 +122,20 @@ function takeEligibleBatch(state, count, accountIds) {
       { status: 400 }
     );
   }
-  return eligible.slice(0, n).map((acc) => ({
+  const rotation = { ...state.tplRotation };
+  const next = (list, key) => {
+    if (rotation.mode === 'random') return pick(list);
+    const tpl = list[rotation[key] % list.length];
+    rotation[key] = (rotation[key] + 1) % list.length;
+    return tpl;
+  };
+  const items = eligible.slice(0, n).map((acc) => ({
     accountId: acc.id,
     email: acc.email,
-    title: resolveTemplate(pick(titles).content),
-    body: resolveTemplate(pick(contents).content)
+    title: resolveTemplate(next(titles, 'title').content),
+    body: resolveTemplate(next(contents, 'content').content)
   }));
+  return { items, rotation };
 }
 
 function statsOf(accounts) {
@@ -121,12 +151,14 @@ async function loadAll() {
   const stored = await chrome.storage.local.get([
     STORAGE.accounts,
     STORAGE.templates,
-    STORAGE.schedule
+    STORAGE.schedule,
+    STORAGE.tplRotation
   ]);
   return {
     accounts: Array.isArray(stored[STORAGE.accounts]) ? stored[STORAGE.accounts] : [],
     templates: Array.isArray(stored[STORAGE.templates]) ? stored[STORAGE.templates] : [],
-    schedule: Array.isArray(stored[STORAGE.schedule]) ? stored[STORAGE.schedule] : []
+    schedule: Array.isArray(stored[STORAGE.schedule]) ? stored[STORAGE.schedule] : [],
+    tplRotation: normalizeRotation(stored[STORAGE.tplRotation])
   };
 }
 
@@ -135,6 +167,7 @@ async function saveAll(patch) {
   if (patch.accounts) next[STORAGE.accounts] = patch.accounts;
   if (patch.templates) next[STORAGE.templates] = patch.templates;
   if (patch.schedule) next[STORAGE.schedule] = patch.schedule;
+  if (patch.tplRotation) next[STORAGE.tplRotation] = normalizeRotation(patch.tplRotation);
   if (Object.keys(next).length) await chrome.storage.local.set(next);
 }
 
@@ -347,12 +380,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
         return { ok: true, templates: all.templates };
       }
+      case 'setTemplateEnabled': {
+        const id = String(payload.id || '');
+        const enabled = payload.enabled !== false;
+        const all = await withStore(async () => {
+          const state = await loadAll();
+          const idx = state.templates.findIndex((t) => t.id === id);
+          if (idx < 0) throw Object.assign(new Error('Template not found.'), { status: 404 });
+          state.templates[idx] = { ...state.templates[idx], enabled };
+          await saveAll({ templates: state.templates });
+          return state;
+        });
+        return { ok: true, templates: all.templates };
+      }
+      case 'setTemplateRotation': {
+        const mode = ROTATION_MODES.includes(payload.mode) ? payload.mode : 'order';
+        const tplRotation = await withStore(async () => {
+          const state = await loadAll();
+          const next = { ...state.tplRotation, mode };
+          await saveAll({ tplRotation: next });
+          return next;
+        });
+        return { ok: true, tplRotation };
+      }
       case 'buildSchedule': {
         const count = Math.max(0, Math.floor(Number(payload.count) || 0));
         if (!count) throw Object.assign(new Error('Enter how many accounts to schedule.'), { status: 400 });
         const all = await withStore(async () => {
           const state = await loadAll();
-          const batch = takeEligibleBatch(state, count);
+          const { items: batch, rotation } = takeEligibleBatch(state, count);
           let t = Date.now() + 15 * 60 * 1000;
           const schedule = batch.map((item, i) => {
             if (i > 0) t += GAP_MINUTES * 60 * 1000;
@@ -367,7 +423,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               createdAt: new Date().toISOString()
             };
           });
-          await saveAll({ schedule });
+          await saveAll({ schedule, tplRotation: rotation });
           return { ...state, schedule };
         });
         return {
@@ -387,12 +443,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         const all = await withStore(async () => {
           const state = await loadAll();
-          const items = takeEligibleBatch(
+          const { items, rotation } = takeEligibleBatch(
             state,
             accountIds.length || count,
             accountIds.length ? accountIds : undefined
           );
-          await saveAll({ schedule: [] });
+          await saveAll({ schedule: [], tplRotation: rotation });
           return { ...state, schedule: [], items };
         });
         return {

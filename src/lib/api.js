@@ -39,6 +39,14 @@
     return call('deleteTemplate', { id });
   }
 
+  async function setTemplateEnabled(id, enabled) {
+    return call('setTemplateEnabled', { id, enabled: Boolean(enabled) });
+  }
+
+  async function setTemplateRotation(mode) {
+    return call('setTemplateRotation', { mode });
+  }
+
   async function buildSchedule(count) {
     return call('buildSchedule', { count });
   }
@@ -69,6 +77,8 @@
     clearAccounts,
     saveTemplate,
     deleteTemplate,
+    setTemplateEnabled,
+    setTemplateRotation,
     buildSchedule,
     prepareDirectSend,
     markAccountSent,
